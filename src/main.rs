@@ -14,6 +14,8 @@ use std::{
 
 mod cache;
 mod safety;
+#[cfg(windows)]
+mod windows;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -151,6 +153,21 @@ pub(crate) fn git_str(path: &Path, args: &[&str]) -> Result<String> {
     )
 }
 
+fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(windows)]
+    return dunce::canonicalize(path);
+    #[cfg(not(windows))]
+    path.canonicalize()
+}
+
+pub(crate) fn plain(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    if windows::is_reparse(meta) {
+        return false;
+    }
+    !meta.is_symlink()
+}
+
 fn real_dir(path: &Path, create: bool) -> Result<()> {
     if create {
         match fs::create_dir(path) {
@@ -160,7 +177,7 @@ fn real_dir(path: &Path, create: bool) -> Result<()> {
         }
     }
     ensure!(
-        fs::symlink_metadata(path)?.is_dir(),
+        fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && plain(&m)),
         "not a real directory: {}",
         path.display()
     );
@@ -174,8 +191,17 @@ fn lock_file(path: &Path) -> Result<File> {
     opts.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = opts.open(path)?;
-    ensure!(file.metadata()?.is_file(), "not a regular lock file");
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && plain(&metadata),
+        "not a regular lock file"
+    );
     Ok(file)
 }
 
@@ -202,17 +228,16 @@ impl Repo {
             git_str(cwd, &["rev-parse", "--is-bare-repository"])? == "false",
             "a non-bare Git repository is required"
         );
-        let common = PathBuf::from(git_str(
+        let common = canonical_path(Path::new(&git_str(
             cwd,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?)
-        .canonicalize()?;
-        let main = safety::registrations(cwd)?
+        )?))?;
+        let main_path = safety::registrations(cwd)?
             .into_iter()
             .next()
             .context("Git did not report a main worktree")?
-            .path
-            .canonicalize()?;
+            .path;
+        let main = canonical_path(&main_path)?;
         ensure!(
             common == main.join(".git"),
             "the main worktree must have a regular .git directory"
@@ -264,7 +289,9 @@ impl Repo {
             Err(e) => return Err(e.into()),
         }
         ensure!(
-            fs::symlink_metadata(marker)?.is_file() && fs::read_to_string(marker)? == owner,
+            fs::symlink_metadata(marker)?.is_file()
+                && plain(&fs::symlink_metadata(marker)?)
+                && fs::read_to_string(marker)? == owner,
             "worktree directory belongs to another checkout or has an invalid owner marker"
         );
         Ok(self)
@@ -285,7 +312,10 @@ impl Repo {
         let path = self.meta.join("state.json");
         let state: State = match fs::symlink_metadata(&path) {
             Ok(info) => {
-                ensure!(info.is_file(), "state.json is not a regular file");
+                ensure!(
+                    info.is_file() && plain(&info),
+                    "state.json is not a regular file"
+                );
                 serde_json::from_reader(File::open(&path)?).context("invalid state file")?
             }
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(State::default()),
@@ -322,13 +352,13 @@ impl Repo {
         let path = self.worktrees.join(name);
         real_dir(&path, false)?;
         ensure!(
-            path.canonicalize()? == path,
+            canonical_path(&path)? == path,
             "managed checkout path changed"
         );
         let branch = format!("refs/heads/uaw/{name}");
         let r = safety::registrations(&self.main)?
             .into_iter()
-            .find(|r| r.path == path)
+            .find(|r| canonical_path(&r.path).is_ok_and(|p| p == path))
             .context("managed checkout is no longer registered in Git")?;
         ensure!(
             r.branch.as_deref() == Some(branch.as_str()),
@@ -352,7 +382,7 @@ fn fingerprint(project: &Path, target: &str) -> Result<String> {
     ] {
         let file = project.join(name);
         match fs::symlink_metadata(&file) {
-            Ok(meta) if meta.is_file() => {
+            Ok(meta) if meta.is_file() && plain(&meta) => {
                 let bytes = fs::read(&file)?;
                 digest.update([1]);
                 digest.update((bytes.len() as u64).to_le_bytes());
@@ -442,10 +472,8 @@ fn seed(repo: &Repo, state: &mut State, target: String) -> Result<()> {
     let saved = tmp.keep();
     if let Some(old) = old {
         let path = repo.meta.join(old.directory);
-        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
-            && let Err(err) = fs::remove_dir_all(&path)
-        {
-            eprintln!("could not remove previous generated snapshot: {err}");
+        if let Err(err) = safety::remove_previous_snapshot(&repo.meta, &path) {
+            eprintln!("could not remove previous generated snapshot: {err:#}");
         }
     }
     eprintln!("seed saved ({})", saved.display());

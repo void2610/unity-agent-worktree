@@ -1,10 +1,10 @@
 # Unity Agent Worktree
 
-`uaw` is a Rust CLI for short-lived Unity worktrees. It creates ordinary Git worktrees, gives each its own copy-on-write `Library/` on macOS, and can reclaim released worktrees on the next checkout. It does not require Bash, Unity's worktree-cow tool, or an agent-specific plugin.
+`uaw` is a Rust CLI for short-lived Unity worktrees. It creates ordinary Git worktrees, gives each its own copy-on-write `Library/` on macOS or Windows, and can reclaim released worktrees on the next checkout. It does not require Bash, Unity's worktree-cow tool, or an agent-specific plugin.
 
 ## Install
 
-You need Rust 1.89+, Git 2.40+ and macOS with APFS for warm caches. The project and worktrees must use the same volume. This version supports a Unity project at the non-bare repository root.
+You need Rust 1.89+ and Git 2.40+. Warm caches require APFS on macOS or [ReFS block cloning](https://learn.microsoft.com/windows-server/storage/refs/block-cloning) on Windows (for example, a Windows 11 ReFS Dev Drive). The repository, snapshots and worktrees must be on the same volume. For NTFS, use `uaw acquire NAME --cold`; the tool never falls back to an ordinary full copy. This version supports a Unity project at the non-bare repository root.
 
 ```sh
 cargo install --locked --git https://github.com/void2610/unity-agent-worktree
@@ -33,7 +33,7 @@ uaw gc --apply                  # apply the default 30-minute grace period
 
 Warm snapshots are opt-in. `seed` reads the imported cache only when the main worktree has no detected Unity process using its database files. It refuses untracked changes or ignored inputs under Assets, Packages and ProjectSettings. The seed is keyed by the Editor version file, package manifest and lock, OS/architecture, and the supplied target label. Use the label of the actual imported Editor target; it is not an assertion about the Editor's build setting. Re-seed after changing it. Dependencies reached via paths outside the project (for example local packages) should be managed independently.
 
-The snapshot takes an allowlist of import caches: Asset Database, artifacts/DataStore, the package cache and manager state, and shader cache. It does not copy Bee, BurstCache, ScriptAssemblies, or Unity's Editor/session locks. Costly imports may be reused, but compilation, package resolution and imports for changed assets may still happen. The native macOS backend calls `clonefile(2)` per regular file, rejects symlinks and special files, and does not fall back to byte copying. It publishes a complete cache atomically without replacing an existing `Library/`.
+The snapshot takes an allowlist of import caches: Asset Database, artifacts/DataStore, the package cache and manager state, and shader cache. It does not copy Bee, BurstCache, ScriptAssemblies, or Unity's Editor/session locks. Costly imports may be reused, but compilation, package resolution and imports for changed assets may still happen. The native macOS backend calls `clonefile(2)` per regular file. Windows uses `FSCTL_DUPLICATE_EXTENTS_TO_FILE` for complete ReFS allocation units and writes at most one partial allocation unit per file. If Windows rejects an aligned request (for example, an integrity-stream mismatch), the cache operation fails rather than falling back to a full copy. Both backends reject links and special files and publish a complete cache without replacing an existing `Library/`.
 
 ## Cleanup policy
 
@@ -49,4 +49,11 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-Integration tests use disposable repositories. The macOS tests exercise native APFS clones with synthetic cache files and check that editor state, mismatched packages, and links fail safely. A disposable project was also opened before and after hydration with Unity 6000.3.10f1 on Apple Silicon; this is a smoke check, not a benchmark. On Linux, the Git/session checks can be run locally with cold checkouts; there is no warm-cache backend.
+Integration tests use disposable repositories. The macOS tests exercise native APFS clones with synthetic cache files and check that editor state, mismatched packages, and links fail safely. A disposable project was also opened before and after hydration with Unity 6000.3.10f1 on Apple Silicon; this is a smoke check, not a benchmark. On Linux, run the Git/session checks locally with cold checkouts; there is no warm-cache backend. On Windows, the platform tests check session and database handles. To run the volume-specific tests in PowerShell, set each variable to an existing writable scratch directory on that filesystem:
+
+```powershell
+$env:UAW_TEST_NTFS_DIR = 'C:\scratch'
+cargo test --locked windows_ntfs_fails_closed_for_warm_cache -- --ignored
+$env:UAW_TEST_REFS_DIR = 'R:\scratch'
+cargo test --locked windows_refs_clones_aligned_data_and_final_partial_unit -- --ignored
+```

@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use std::{
     fs,
@@ -41,12 +41,15 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let files = tempfile::tempdir().unwrap();
-        let repo = files
-            .path()
-            .canonicalize()
-            .unwrap()
-            .join("project has spaces");
+        Self::at(tempfile::tempdir().unwrap())
+    }
+
+    fn at(files: tempfile::TempDir) -> Self {
+        #[cfg(windows)]
+        let parent = dunce::canonicalize(files.path()).unwrap();
+        #[cfg(not(windows))]
+        let parent = files.path().canonicalize().unwrap();
+        let repo = parent.join("project has spaces");
         fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-qb", "main"]);
         git(&repo, &["config", "user.name", "Fixture"]);
@@ -185,6 +188,7 @@ fn git_lock_and_in_progress_git_operation_prevent_collection() {
 fn managed_commands_hold_a_lease_and_preserve_exit_code() {
     let f = Fixture::new();
     let path = f.cold("lease");
+    #[cfg(not(windows))]
     let mut child = f
         .command()
         .args([
@@ -198,6 +202,10 @@ fn managed_commands_hold_a_lease_and_preserve_exit_code() {
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
+    #[cfg(windows)]
+    let mut child = f.command().args(["run", "lease", "--", "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+        "New-Item -ItemType File ready | Out-Null; while (!(Test-Path -LiteralPath stop)) { Start-Sleep -Milliseconds 50 }; exit 17"])
+        .stdout(Stdio::null()).spawn().unwrap();
     let started = Instant::now();
     while !path.join("ready").exists() && started.elapsed() < Duration::from_secs(5) {
         std::thread::sleep(Duration::from_millis(20));
@@ -371,4 +379,85 @@ fn active_editor_marker_and_cache_symlinks_are_refused() {
         stderr(&unsafe_link)
     );
     assert_eq!(fs::read_to_string(f.repo.join("Tracked")).unwrap(), "base");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_running_unity_state_and_open_cache_are_kept() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let f = Fixture::new();
+    let path = f.cold("windows-locks");
+    let cache = path.join("Library");
+    fs::create_dir(&cache).unwrap();
+    let marker = cache.join("EditorInstance.json");
+    fs::write(
+        &marker,
+        format!("{{\"process_id\":{}}}", std::process::id()),
+    )
+    .unwrap();
+    let active = f.uaw(&["release", "windows-locks"]);
+    assert!(!active.status.success());
+    assert!(
+        stderr(&active).contains("may still be live"),
+        "{}",
+        stderr(&active)
+    );
+    fs::remove_file(marker).unwrap();
+    let db = cache.join("ArtifactDB");
+    fs::write(&db, "fixture").unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&db)
+        .unwrap();
+    let busy = f.uaw(&["release", "windows-locks"]);
+    assert!(!busy.status.success());
+    assert!(
+        stderr(&busy).contains("open or inaccessible"),
+        "{}",
+        stderr(&busy)
+    );
+    drop(held);
+    ok(&f.uaw(&["release", "windows-locks"]));
+    ok(&f.apply());
+    assert!(!path.exists());
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "set UAW_TEST_NTFS_DIR to a writable NTFS directory"]
+fn windows_ntfs_fails_closed_for_warm_cache() {
+    let root = std::env::var_os("UAW_TEST_NTFS_DIR").expect("set UAW_TEST_NTFS_DIR");
+    let f = Fixture::at(tempfile::tempdir_in(root).unwrap());
+    fs::create_dir(f.repo.join("Library")).unwrap();
+    fs::write(f.repo.join("Library/ArtifactDB"), "fixture").unwrap();
+    let out = f.uaw(&["seed"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("require ReFS"), "{}", stderr(&out));
+    assert!(f.cold("ntfs").exists());
+    assert!(!stdout(&f.uaw(&["list", "--json"])).contains("\"snapshot\": {"));
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "set UAW_TEST_REFS_DIR to a writable ReFS directory"]
+fn windows_refs_clones_aligned_data_and_final_partial_unit() {
+    let root = std::env::var_os("UAW_TEST_REFS_DIR").expect("set UAW_TEST_REFS_DIR");
+    let f = Fixture::at(tempfile::tempdir_in(root).unwrap());
+    fs::create_dir(f.repo.join("Library")).unwrap();
+    let original = f.repo.join("Library/ArtifactDB");
+    let data: Vec<_> = (0..(2 * 1024 * 1024 + 17))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    fs::write(&original, &data).unwrap();
+    ok(&f.uaw(&["seed"]));
+    let out = f.uaw(&["acquire", "refs", "--no-gc"]);
+    ok(&out);
+    let path = PathBuf::from(stdout(&out).trim()).join("Library/ArtifactDB");
+    assert_eq!(fs::read(&path).unwrap(), data);
+    use std::io::{Seek, SeekFrom, Write};
+    let mut w = fs::OpenOptions::new().write(true).open(path).unwrap();
+    w.seek(SeekFrom::Start(65536)).unwrap();
+    w.write_all(b"private edit").unwrap();
+    assert_eq!(fs::read(original).unwrap(), data);
 }

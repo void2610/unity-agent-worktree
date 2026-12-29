@@ -1,4 +1,4 @@
-use crate::{Repo, git, git_str, output};
+use crate::{Repo, canonical_path, git, git_str, output, plain};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     ffi::OsStr,
@@ -59,7 +59,10 @@ pub(crate) fn editor_closed(project: &Path) -> Result<()> {
     let instance = project.join("Library/EditorInstance.json");
     match fs::symlink_metadata(&instance) {
         Ok(info) => {
-            ensure!(info.is_file(), "invalid EditorInstance.json entry");
+            ensure!(
+                info.is_file() && plain(&info),
+                "invalid EditorInstance.json entry"
+            );
             let j: serde_json::Value = serde_json::from_reader(fs::File::open(instance)?)
                 .context("unable to validate Unity editor state")?;
             let pid = j.get("process_id").or_else(|| j.get("pid"));
@@ -78,7 +81,12 @@ pub(crate) fn editor_closed(project: &Path) -> Result<()> {
                         "Unity editor PID {pid} may still be live"
                     );
                 }
-                #[cfg(not(unix))]
+                #[cfg(windows)]
+                ensure!(
+                    crate::windows::pid_gone(pid)?,
+                    "Unity editor PID {pid} may still be live"
+                );
+                #[cfg(not(any(unix, windows)))]
                 bail!("cannot verify Unity editor PID {pid} on this platform");
             } else {
                 bail!(
@@ -100,13 +108,24 @@ pub(crate) fn editor_closed(project: &Path) -> Result<()> {
         let p = project.join(marker);
         match fs::symlink_metadata(&p) {
             Ok(info) => {
-                ensure!(info.is_file(), "unexpected Unity state entry: {marker}");
+                ensure!(
+                    info.is_file() && plain(&info),
+                    "unexpected Unity state entry: {marker}"
+                );
                 files.push(p);
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
     }
+    #[cfg(windows)]
+    {
+        let _handles = files
+            .iter()
+            .map(|p| crate::windows::probe_idle_file(p))
+            .collect::<Result<Vec<_>>>()?;
+    }
+    #[cfg(not(windows))]
     if !files.is_empty() {
         #[cfg(target_os = "macos")]
         let lsof = "/usr/sbin/lsof";
@@ -126,6 +145,12 @@ pub(crate) fn editor_closed(project: &Path) -> Result<()> {
 }
 
 pub(crate) fn git_remove(repo: &Repo, path: &Path) -> Result<()> {
+    ensure!(
+        path.parent() == Some(repo.worktrees.as_path())
+            && canonical_path(path)? == path
+            && plain(&fs::symlink_metadata(path)?),
+        "refusing to remove a path outside the managed worktree root"
+    );
     git(
         &repo.main,
         &[
@@ -138,11 +163,20 @@ pub(crate) fn git_remove(repo: &Repo, path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn validate_generated(path: &Path, device: u64) -> Result<()> {
+fn validate_generated(path: &Path, checkout: &Path) -> Result<()> {
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt as _;
+    ensure!(
+        path.starts_with(checkout),
+        "generated path escaped checkout"
+    );
     let info = fs::symlink_metadata(path)?;
-    ensure!(info.dev() == device, "nested volume under generated files");
+    #[cfg(unix)]
+    ensure!(
+        info.dev() == fs::metadata(checkout)?.dev(),
+        "nested volume under generated files"
+    );
+    ensure!(plain(&info), "link or reparse point under generated paths");
     ensure!(
         info.is_file() || info.is_dir(),
         "symlink or special file under generated paths"
@@ -154,7 +188,7 @@ fn validate_generated(path: &Path, device: u64) -> Result<()> {
                 entry.file_name() != ".git",
                 "nested repository under generated files"
             );
-            validate_generated(&entry.path(), device)?;
+            validate_generated(&entry.path(), checkout)?;
         }
     }
     Ok(())
@@ -163,7 +197,7 @@ fn validate_generated(path: &Path, device: u64) -> Result<()> {
 pub(crate) fn ensure_removable(repo: &Repo, worktree: &Path, initial_head: &str) -> Result<()> {
     let r = registrations(&repo.main)?
         .into_iter()
-        .find(|r| r.path == worktree)
+        .find(|r| canonical_path(&r.path).is_ok_and(|p| p == worktree))
         .context("unregistered worktree")?;
     ensure!(!r.locked, "Git worktree is locked");
     ensure!(
@@ -254,14 +288,18 @@ pub(crate) fn ensure_removable(repo: &Repo, worktree: &Path, initial_head: &str)
             fs::symlink_metadata(&generated)?.is_dir(),
             "generated directory is not a real directory"
         );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            validate_generated(&generated, fs::metadata(worktree)?.dev())?;
-        }
-        #[cfg(not(unix))]
-        bail!("automatic removal of ignored files is not supported on this platform");
+        validate_generated(&generated, worktree)?;
     }
     editor_closed(worktree)?;
+    Ok(())
+}
+
+pub(crate) fn remove_previous_snapshot(root: &Path, path: &Path) -> Result<()> {
+    ensure!(
+        path.parent() == Some(root) && canonical_path(path)? == path,
+        "previous snapshot no longer lies in repository metadata"
+    );
+    validate_generated(path, root)?;
+    fs::remove_dir_all(path)?;
     Ok(())
 }
