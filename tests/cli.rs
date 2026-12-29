@@ -1,0 +1,374 @@
+#![cfg(unix)]
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant},
+};
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    ok(&out);
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+fn ok(output: &Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+struct Fixture {
+    _files: tempfile::TempDir,
+    repo: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let files = tempfile::tempdir().unwrap();
+        let repo = files
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("project has spaces");
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-qb", "main"]);
+        git(&repo, &["config", "user.name", "Fixture"]);
+        git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+        git(&repo, &["config", "commit.gpgsign", "false"]);
+        git(&repo, &["config", "core.hooksPath", "/dev/null"]);
+        fs::write(
+            repo.join(".gitignore"),
+            "/Library/\n/Logs/\n/Temp/\n/obj/\n*.local\n",
+        )
+        .unwrap();
+        fs::write(repo.join("Tracked"), "base").unwrap();
+        fs::create_dir(repo.join("ProjectSettings")).unwrap();
+        fs::create_dir(repo.join("Packages")).unwrap();
+        fs::write(
+            repo.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.3.10f1\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("Packages/manifest.json"),
+            r#"{"dependencies":{}}"#,
+        )
+        .unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "fixture"]);
+        Self {
+            _files: files,
+            repo,
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_uaw"));
+        command.arg("--repo").arg(&self.repo);
+        command
+    }
+
+    fn uaw(&self, args: &[&str]) -> Output {
+        self.command().args(args).output().unwrap()
+    }
+
+    fn cold(&self, name: &str) -> PathBuf {
+        let out = self.uaw(&["acquire", name, "--cold", "--no-gc"]);
+        ok(&out);
+        PathBuf::from(stdout(&out).trim())
+    }
+
+    fn apply(&self) -> Output {
+        self.uaw(&["gc", "--apply", "--grace-minutes", "0"])
+    }
+}
+
+#[test]
+fn preview_and_auto_gc_never_delete_the_branch() {
+    let f = Fixture::new();
+    let first = f.cold("one");
+    fs::create_dir(first.join("Library")).unwrap();
+    fs::write(first.join("Library/cache"), "discardable cache").unwrap();
+    ok(&f.uaw(&["release", "one"]));
+    let preview = f.uaw(&["gc", "--grace-minutes", "0"]);
+    ok(&preview);
+    assert!(stdout(&preview).contains("eligible\tone"));
+    assert!(first.exists());
+    let out = f.uaw(&["acquire", "two", "--cold", "--grace-minutes", "0"]);
+    ok(&out);
+    assert!(!first.exists());
+    assert!(PathBuf::from(stdout(&out).trim()).exists());
+    assert_eq!(
+        git(&f.repo, &["rev-parse", "uaw/one"]),
+        git(&f.repo, &["rev-parse", "main"])
+    );
+    assert!(!stdout(&f.uaw(&["list", "--json"])).contains("\"one\""));
+}
+
+#[test]
+fn active_dirty_untracked_ignored_and_local_commits_survive() {
+    let f = Fixture::new();
+    let active = f.cold("active");
+    let dirty = f.cold("dirty");
+    let ignored = f.cold("ignored");
+    let committed = f.cold("committed");
+    let untracked = f.cold("untracked");
+    for name in ["dirty", "ignored", "committed", "untracked"] {
+        ok(&f.uaw(&["release", name]));
+    }
+    fs::write(dirty.join("Tracked"), "dirty").unwrap();
+    fs::write(ignored.join("notes.local"), "important ignored content").unwrap();
+    fs::write(untracked.join("scratch.txt"), "work").unwrap();
+    git(
+        &committed,
+        &["commit", "--allow-empty", "-qm", "local commit"],
+    );
+    let out = f.apply();
+    ok(&out);
+    for path in [active, dirty, ignored, committed, untracked] {
+        assert!(path.exists(), "{}", path.display());
+    }
+    let log = stderr(&out);
+    for reason in [
+        "not released",
+        "tracked or untracked",
+        "outside generated",
+        "head changed",
+    ] {
+        assert!(log.contains(reason), "{log}");
+    }
+}
+
+#[test]
+fn git_lock_and_in_progress_git_operation_prevent_collection() {
+    let f = Fixture::new();
+    let locked = f.cold("locked");
+    let rebase = f.cold("sequencer");
+    ok(&f.uaw(&["release", "locked"]));
+    ok(&f.uaw(&["release", "sequencer"]));
+    git(&f.repo, &["worktree", "lock", locked.to_str().unwrap()]);
+    let marker = git(
+        &rebase,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "CHERRY_PICK_HEAD",
+        ],
+    );
+    fs::write(marker, git(&f.repo, &["rev-parse", "HEAD"])).unwrap();
+    let out = f.apply();
+    ok(&out);
+    assert!(locked.exists() && rebase.exists());
+    assert!(stderr(&out).contains("Git worktree is locked"));
+    assert!(stderr(&out).contains("CHERRY_PICK_HEAD"));
+}
+
+#[test]
+fn managed_commands_hold_a_lease_and_preserve_exit_code() {
+    let f = Fixture::new();
+    let path = f.cold("lease");
+    let mut child = f
+        .command()
+        .args([
+            "run",
+            "lease",
+            "--",
+            "sh",
+            "-c",
+            "touch ready; while [ ! -e stop ]; do sleep 0.05; done; exit 17",
+        ])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !path.join("ready").exists() && started.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let ready = path.join("ready").exists();
+    let release = f.uaw(&["release", "lease"]);
+    fs::write(path.join("stop"), "").unwrap();
+    let exit = child.wait().unwrap();
+    assert!(ready);
+    assert!(!release.status.success());
+    assert!(stderr(&release).contains("session is still in use"));
+    assert_eq!(exit.code(), Some(17));
+    fs::remove_file(path.join("ready")).unwrap();
+    fs::remove_file(path.join("stop")).unwrap();
+    ok(&f.uaw(&["release", "lease"]));
+    ok(&f.apply());
+    assert!(!path.exists());
+}
+
+#[test]
+fn nested_repo_and_unmanaged_checkout_are_not_removed() {
+    let f = Fixture::new();
+    let nested = f.cold("nested");
+    ok(&f.uaw(&["release", "nested"]));
+    fs::create_dir(nested.join("Library")).unwrap();
+    git(&nested.join("Library"), &["init", "-q"]);
+    let foreign = f._files.path().join("foreign");
+    git(
+        &f.repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "foreign",
+            foreign.to_str().unwrap(),
+            "main",
+        ],
+    );
+    ok(&f.apply());
+    assert!(nested.join("Library/.git").is_dir());
+    assert!(foreign.exists());
+    assert!(!f.uaw(&["acquire", "../escape", "--cold"]).status.success());
+}
+
+#[test]
+fn submodule_worktrees_are_previewed_as_ineligible() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    git(
+        &f.repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            child.repo.to_str().unwrap(),
+            "dependency",
+        ],
+    );
+    git(&f.repo, &["commit", "-qam", "add dependency"]);
+    let path = f.cold("submodule");
+    git(
+        &path,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+        ],
+    );
+    ok(&f.uaw(&["release", "submodule"]));
+    let out = f.apply();
+    ok(&out);
+    assert!(stderr(&out).contains("submodules require manual cleanup"));
+    assert!(path.join("dependency/Tracked").exists());
+}
+
+#[test]
+fn assume_unchanged_edits_are_never_collected() {
+    let f = Fixture::new();
+    let path = f.cold("hidden");
+    ok(&f.uaw(&["release", "hidden"]));
+    git(&path, &["update-index", "--assume-unchanged", "Tracked"]);
+    fs::write(path.join("Tracked"), "real local edit").unwrap();
+    assert!(git(&path, &["status", "--porcelain"]).is_empty());
+    let gc = f.apply();
+    ok(&gc);
+    assert!(stderr(&gc).contains("assume-unchanged"));
+    assert_eq!(
+        fs::read_to_string(path.join("Tracked")).unwrap(),
+        "real local edit"
+    );
+}
+#[test]
+fn failed_acquire_does_not_trigger_gc() {
+    let f = Fixture::new();
+    let path = f.cold("released");
+    ok(&f.uaw(&["release", "released"]));
+    let out = f.uaw(&[
+        "acquire",
+        "new",
+        "--cold",
+        "--base",
+        "does-not-exist",
+        "--grace-minutes",
+        "0",
+    ]);
+    assert!(!out.status.success());
+    assert!(path.exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn apfs_caches_are_private_and_mismatched_checkouts_are_rejected() {
+    let f = Fixture::new();
+    let library = f.repo.join("Library");
+    fs::create_dir(&library).unwrap();
+    fs::create_dir(library.join("Artifacts")).unwrap();
+    fs::create_dir(library.join("Bee")).unwrap();
+    fs::write(library.join("ArtifactDB"), "donor").unwrap();
+    fs::write(library.join("Artifacts/hash"), "fixture").unwrap();
+    fs::write(library.join("Artifacts/uds.lock"), "stale").unwrap();
+    fs::write(library.join("Bee/compiler"), "absolute paths").unwrap();
+    ok(&f.uaw(&["seed", "--target", "mac"]));
+    let created = f.uaw(&["acquire", "warm", "--target", "mac", "--no-gc"]);
+    ok(&created);
+    let path = PathBuf::from(stdout(&created).trim());
+    assert_eq!(
+        fs::read_to_string(path.join("Library/Artifacts/hash")).unwrap(),
+        "fixture"
+    );
+    assert!(!path.join("Library/Bee").exists());
+    assert!(!path.join("Library/Artifacts/uds.lock").exists());
+    fs::write(path.join("Library/ArtifactDB"), "separate").unwrap();
+    assert_eq!(
+        fs::read_to_string(library.join("ArtifactDB")).unwrap(),
+        "donor"
+    );
+    fs::write(f.repo.join("Packages/manifest.json"), "{}").unwrap();
+    git(&f.repo, &["commit", "-qam", "new packages"]);
+    let wrong = f.uaw(&["acquire", "mismatch", "--target", "mac", "--no-gc"]);
+    assert!(!wrong.status.success());
+    assert!(
+        stderr(&wrong).contains("package manifest/lock differs"),
+        "{}",
+        stderr(&wrong)
+    );
+    assert!(!path.parent().unwrap().join("mismatch").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn active_editor_marker_and_cache_symlinks_are_refused() {
+    let f = Fixture::new();
+    let library = f.repo.join("Library");
+    fs::create_dir(&library).unwrap();
+    fs::write(library.join("ArtifactDB"), "fixture").unwrap();
+    let held = fs::File::open(library.join("ArtifactDB")).unwrap();
+    let busy = f.uaw(&["seed"]);
+    assert!(!busy.status.success());
+    assert!(stderr(&busy).contains("appears open"), "{}", stderr(&busy));
+    drop(held);
+    std::os::unix::fs::symlink(f.repo.join("Tracked"), library.join("Artifacts")).unwrap();
+    let unsafe_link = f.uaw(&["seed"]);
+    assert!(!unsafe_link.status.success());
+    assert!(
+        stderr(&unsafe_link).contains("refusing symlink"),
+        "{}",
+        stderr(&unsafe_link)
+    );
+    assert_eq!(fs::read_to_string(f.repo.join("Tracked")).unwrap(), "base");
+}
