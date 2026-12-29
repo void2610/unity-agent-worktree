@@ -49,4 +49,4 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-Integration tests use disposable repositories. The macOS tests exercise native APFS clones with synthetic cache files and check that editor state, mismatched packages, and links fail safely. A disposable project was also opened before and after hydration with Unity 6000.3.10f1 on Apple Silicon; this is a smoke check, not a benchmark. Linux CI covers Git/session safety with cold checkouts; it does not provide a warm-cache backend.
+Integration tests use disposable repositories. The macOS tests exercise native APFS clones with synthetic cache files and check that editor state, mismatched packages, and links fail safely. A disposable project was also opened before and after hydration with Unity 6000.3.10f1 on Apple Silicon; this is a smoke check, not a benchmark. On Linux, the Git/session checks can be run locally with cold checkouts; there is no warm-cache backend.
