@@ -117,15 +117,32 @@ pub(crate) struct Repo {
     meta: PathBuf,
 }
 
+// Git hooks can export the caller's index, checkout and object paths. Keep
+// credentials and user configuration, but let Git discover the target tree.
+fn checkout_command(program: &OsStr) -> Command {
+    let mut command = Command::new(program);
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_PREFIX",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_GRAFT_FILE",
+        "GIT_SHALLOW_FILE",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
+
 fn output(path: &Path, args: &[&OsStr]) -> Result<Output> {
-    Command::new("git")
+    checkout_command(OsStr::new("git"))
         .arg("-C")
         .arg(path)
         .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_COMMON_DIR")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .output()
         .with_context(|| format!("could not run Git at {}", path.display()))
@@ -414,6 +431,7 @@ fn status_clean(path: &Path) -> Result<()> {
 }
 
 fn verify_source_inputs(main: &Path) -> Result<()> {
+    safety::check_index_flags(main, &["Assets", "Packages", "ProjectSettings"])?;
     let ignored = git_str(
         main,
         &[
@@ -680,8 +698,9 @@ fn real_main() -> Result<i32> {
             let (program, args) = command
                 .split_first()
                 .ok_or_else(|| anyhow!("command required"))?;
-            let result = Command::new(program)
+            let result = checkout_command(program)
                 .args(args)
+                .env("PWD", &path)
                 .current_dir(path)
                 .status()?;
             drop(lease);

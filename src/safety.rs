@@ -194,6 +194,27 @@ fn validate_generated(path: &Path, checkout: &Path) -> Result<()> {
     Ok(())
 }
 
+// Git status can look clean when tracked changes have been hidden in the index.
+pub(crate) fn check_index_flags(worktree: &Path, paths: &[&str]) -> Result<()> {
+    let mut args = vec![
+        OsStr::new("ls-files"),
+        OsStr::new("-v"),
+        OsStr::new("-z"),
+        OsStr::new("--"),
+    ];
+    args.extend(paths.iter().map(OsStr::new));
+    let flags = git(worktree, &args)?;
+    ensure!(
+        !flags.split(|x| *x == 0).any(|entry| {
+            entry
+                .first()
+                .is_some_and(|flag| *flag == b'S' || flag.is_ascii_lowercase())
+        }),
+        "index has skip-worktree or assume-unchanged paths"
+    );
+    Ok(())
+}
+
 pub(crate) fn ensure_removable(repo: &Repo, worktree: &Path, initial_head: &str) -> Result<()> {
     let r = registrations(&repo.main)?
         .into_iter()
@@ -219,18 +240,7 @@ pub(crate) fn ensure_removable(repo: &Repo, worktree: &Path, initial_head: &str)
         "submodules require manual cleanup; no forced removal"
     );
 
-    let flags = git(
-        worktree,
-        &[OsStr::new("ls-files"), OsStr::new("-v"), OsStr::new("-z")],
-    )?;
-    ensure!(
-        !flags.split(|x| *x == 0).any(|entry| {
-            entry
-                .first()
-                .is_some_and(|flag| *flag == b'S' || flag.is_ascii_lowercase())
-        }),
-        "index has skip-worktree or assume-unchanged paths"
-    );
+    check_index_flags(worktree, &[])?;
     for name in [
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",

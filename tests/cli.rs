@@ -461,3 +461,78 @@ fn windows_refs_clones_aligned_data_and_final_partial_unit() {
     w.write_all(b"private edit").unwrap();
     assert_eq!(fs::read(original).unwrap(), data);
 }
+
+#[test]
+fn run_sets_pwd_for_programs_that_do_not_start_a_shell() {
+    let f = Fixture::new();
+    let tree = f.cold("pwd");
+    let mut cmd = f.command();
+    cmd.env("PWD", &f.repo).args(["run", "pwd", "--"]);
+    #[cfg(unix)]
+    cmd.args(["printenv", "PWD"]);
+    #[cfg(windows)]
+    cmd.args([
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "$env:PWD",
+    ]);
+    let out = cmd.output().unwrap();
+    ok(&out);
+    assert_eq!(Path::new(stdout(&out).trim()), tree);
+}
+
+#[test]
+fn run_ignores_the_callers_checkout_and_index() {
+    let f = Fixture::new();
+    let tree = f.cold("patch");
+    let git_dir = f.repo.join(".git");
+    let in_tree = |args: &[&str]| {
+        let out = f
+            .command()
+            .env("GIT_DIR", &git_dir)
+            .env("GIT_WORK_TREE", &f.repo)
+            .env("GIT_COMMON_DIR", &git_dir)
+            .env("GIT_INDEX_FILE", git_dir.join("index"))
+            .args(["run", "patch", "--", "git"])
+            .args(args)
+            .output()
+            .unwrap();
+        ok(&out);
+        stdout(&out).trim().to_owned()
+    };
+    assert_eq!(in_tree(&["branch", "--show-current"]), "uaw/patch");
+    fs::write(tree.join("Tracked"), "worktree change").unwrap();
+    in_tree(&["add", "--", "Tracked"]);
+    assert_eq!(git(&tree, &["show", ":Tracked"]), "worktree change");
+    assert_eq!(git(&f.repo, &["show", ":Tracked"]), "base");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seed_rejects_hidden_project_edits() {
+    for flag in ["--assume-unchanged", "--skip-worktree"] {
+        let f = Fixture::new();
+        let library = f.repo.join("Library");
+        fs::create_dir(&library).unwrap();
+        fs::write(library.join("ArtifactDB"), "fixture").unwrap();
+        // A local Git setting on an unrelated file is not a Unity import input.
+        git(&f.repo, &["update-index", flag, "Tracked"]);
+        ok(&f.uaw(&["seed"]));
+        let file = "ProjectSettings/ProjectVersion.txt";
+        git(&f.repo, &["update-index", flag, file]);
+        fs::write(f.repo.join(file), "m_EditorVersion: 6000.3.9f1\n").unwrap();
+        assert_eq!(git(&f.repo, &["status", "--porcelain"]), "");
+        let attempt = f.uaw(&["seed"]);
+        assert!(
+            !attempt.status.success(),
+            "accepted an uncommitted Editor version"
+        );
+        assert!(
+            stderr(&attempt).contains(&flag[2..]),
+            "{}",
+            stderr(&attempt)
+        );
+    }
+}
