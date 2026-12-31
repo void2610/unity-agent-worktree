@@ -1580,3 +1580,26 @@ fn forced_gc_retains_unexpected_parent_worktree_metadata() {
     assert_eq!(fs::read_to_string(private).unwrap(), "private work");
     assert!(path.join("vendor/child module/Tracked").is_file());
 }
+
+#[test]
+fn ordinary_gc_retains_unexpected_private_metadata_and_operations() {
+    let f = Fixture::new();
+    let path = f.cold("private-admin");
+    let admin = PathBuf::from(git(&path, &["rev-parse", "--absolute-git-dir"]));
+    let private = admin.join("private-note");
+    fs::write(&private, "private work").unwrap();
+    ok(&f.uaw(&["release", "private-admin"]));
+    let out = f.apply();
+    ok(&out);
+    assert!(stderr(&out).contains("unexpected private worktree metadata"));
+    assert_eq!(fs::read_to_string(&private).unwrap(), "private work");
+    fs::remove_file(private).unwrap();
+    let marker = admin.join("index.lock");
+    fs::write(&marker, "in-progress operation").unwrap();
+    let out = f.apply();
+    ok(&out);
+    assert!(path.exists());
+    fs::remove_file(marker).unwrap();
+    ok(&f.apply());
+    assert!(!path.exists());
+}

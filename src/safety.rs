@@ -556,9 +556,9 @@ pub(crate) fn capture_module_baselines(repo: &Repo, worktree: &Path) -> Result<M
     Ok(audit.observed)
 }
 
-// Forced worktree removal also removes its private administration directory.
+// Any worktree removal also removes its private administration directory.
 // Permit only verified Git bookkeeping plus the independently audited modules.
-fn verify_force_admin(admin: &Path, head: &str) -> Result<()> {
+fn verify_removal_admin(admin: &Path, head: &str) -> Result<()> {
     fn empty_ref_tree(path: &Path) -> Result<()> {
         let info = fs::symlink_metadata(path)?;
         ensure!(
@@ -667,12 +667,12 @@ pub(crate) fn ensure_removable(
     editor_closed(worktree)?;
     let mut audit = ModuleAudit::new(worktree, true);
     let has_modules = inspect_submodules(worktree, &admin, &links, &mut audit)?;
+    verify_removal_admin(&admin, initial_head)?;
     if has_modules {
         ensure!(
             !audit.observed.is_empty() && baselines == Some(&audit.observed),
             "submodule private metadata changed or lacks an acquisition baseline; retained for manual review"
         );
-        verify_force_admin(&admin, initial_head)?;
         Ok(RemovalMode::PrivateSubmodules)
     } else {
         Ok(RemovalMode::Ordinary)
@@ -711,6 +711,7 @@ pub(crate) fn rollback_acquire(
         !registration.locked && !registration.prunable && registration.branch.as_deref() == branch,
         "worktree registration changed or is locked"
     );
+    verify_removal_admin(&admin, head)?;
     if !has_modules {
         return git_remove(repo, worktree, RemovalMode::Ordinary);
     }
