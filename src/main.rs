@@ -753,16 +753,13 @@ fn gc(repo: &Repo, state: &mut State, apply: bool, grace_minutes: u64) -> Result
             // Do not begin an irreversible removal if the registry is not writable.
             repo.save(state)
                 .context("cannot persist registry; refusing checkout removal")?;
-            // Revalidate the force exception immediately before deleting.
-            let result = if mode == safety::RemovalMode::PrivateSubmodules {
+            // Check again after writing the registry, for every removal mode.
+            let result =
                 safety::ensure_removable(repo, &path, &entry.initial_head, entry.modules.as_ref())
                     .and_then(|current| {
-                        ensure!(current == mode, "submodule cleanup mode changed");
+                        ensure!(current == mode, "cleanup mode changed");
                         safety::git_remove(repo, &path, mode)
-                    })
-            } else {
-                safety::git_remove(repo, &path, mode)
-            };
+                    });
             if let Err(reason) = result {
                 failures += 1;
                 eprintln!("kept {name}: {reason:#}");
