@@ -959,3 +959,83 @@ fn collection_still_rejects_symlinks_under_generated_directories() {
     );
     assert_eq!(fs::read_link(link).unwrap(), Path::new("../Tracked"));
 }
+
+#[cfg(unix)]
+fn post_checkout_hook(f: &Fixture, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let hooks = f.repo.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("post-checkout");
+    fs::write(&hook, format!("#!/bin/sh\nset -e\n{script}\n")).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    git(
+        &f.repo,
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_post_checkout_hook_rolls_back_a_pristine_checkout_and_allows_retry() {
+    let f = Fixture::new();
+    post_checkout_hook(&f, "exit 42");
+    let out = f.uaw(&["acquire", "hook", "--cold", "--no-gc"]);
+    assert!(!out.status.success());
+    assert_no_checkout(&f, "hook");
+    git(&f.repo, &["config", "core.hooksPath", "/dev/null"]);
+    assert!(f.cold("hook").is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_post_checkout_hook_preserves_changed_files() {
+    let f = Fixture::new();
+    post_checkout_hook(&f, "echo mine > Tracked; exit 42");
+    let out = f.uaw(&["acquire", "hookdirty", "--cold", "--no-gc"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("retained for manual review"));
+    assert_eq!(
+        fs::read_to_string(checkout(&f, "hookdirty").join("Tracked"))
+            .unwrap()
+            .trim(),
+        "mine"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_preserves_detached_parent_commits_after_reset() {
+    let f = Fixture::new();
+    mismatched_seed(&f);
+    post_checkout_hook(
+        &f,
+        "echo mine > draft.txt; git add draft.txt; git commit -qm private-work; git reset -q --hard \"$2\"",
+    );
+    let out = f.uaw(&["acquire", "reflog", "--target", "mac", "--no-gc"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("HEAD reflog"), "{}", stderr(&out));
+    let path = checkout(&f, "reflog");
+    let private_commit = git(&path, &["rev-parse", "HEAD@{1}"]);
+    assert_eq!(
+        git(&path, &["show", &format!("{private_commit}:draft.txt")]),
+        "mine"
+    );
+    assert_eq!(
+        git(&path, &["rev-parse", "HEAD"]),
+        git(&f.repo, &["rev-parse", "main"])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_preserves_checkout_when_parent_reflog_cannot_be_verified() {
+    let f = Fixture::new();
+    post_checkout_hook(
+        &f,
+        "rm -f \"$(git rev-parse --git-path logs/HEAD)\"; exit 42",
+    );
+    let out = f.uaw(&["acquire", "missinglog", "--cold", "--no-gc"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("HEAD reflog"), "{}", stderr(&out));
+    assert!(checkout(&f, "missinglog").is_dir());
+}

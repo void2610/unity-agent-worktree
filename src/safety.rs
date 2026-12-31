@@ -386,6 +386,13 @@ pub(crate) fn rollback_acquire(
         canonical_path(&admin.join(back_pointer.trim_end()))? == worktree.join(".git"),
         "Git metadata belongs to another checkout"
     );
+    // HEAD can be reset to its starting commit after creating detached work.
+    // Removing this registration would also remove its private HEAD reflog.
+    let history = git_str(worktree, &["reflog", "show", "--format=%H", "HEAD"])?;
+    ensure!(
+        !history.is_empty() && history.lines().all(|commit| commit == head),
+        "checkout HEAD reflog is missing or contains other commits"
+    );
     let has_modules = pristine_tree(worktree, &admin, head, branch)?;
     let registration = registrations(&repo.main)?
         .into_iter()

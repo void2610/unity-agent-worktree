@@ -557,7 +557,7 @@ fn acquire(
     let lease = repo.lease(name)?;
     lease.try_lock().context("session is locked")?;
     // Keep setup provisional. Never delete or reset a named branch on failure.
-    git(
+    if let Err(err) = git(
         &repo.main,
         &[
             OsStr::new("worktree"),
@@ -566,7 +566,18 @@ fn acquire(
             path.as_os_str(),
             OsStr::new(&sha),
         ],
-    )?;
+    ) {
+        // A failing post-checkout hook can leave a registered, detached worktree.
+        if !fs::symlink_metadata(&path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+            && let Err(remove) = safety::rollback_acquire(repo, &path, &sha, None, None)
+        {
+            eprintln!(
+                "could not roll back checkout at {}: {remove:#}; retained for manual review",
+                path.display()
+            );
+        }
+        return Err(err).context("could not create checkout");
+    }
     let mut attached = false;
     let mut new_modules = None;
     let result = (|| -> Result<()> {
