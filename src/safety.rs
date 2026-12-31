@@ -1,6 +1,7 @@
 use crate::{Repo, canonical_path, git, git_str, output, plain};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs,
     io::ErrorKind,
@@ -144,13 +145,18 @@ pub(crate) fn editor_closed(project: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn git_remove(repo: &Repo, path: &Path) -> Result<()> {
+fn check_location(repo: &Repo, path: &Path) -> Result<()> {
     ensure!(
         path.parent() == Some(repo.worktrees.as_path())
             && canonical_path(path)? == path
             && plain(&fs::symlink_metadata(path)?),
         "refusing to remove a path outside the managed worktree root"
     );
+    Ok(())
+}
+
+pub(crate) fn git_remove(repo: &Repo, path: &Path) -> Result<()> {
+    check_location(repo, path)?;
     git(
         &repo.main,
         &[
@@ -163,66 +169,82 @@ pub(crate) fn git_remove(repo: &Repo, path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct CheckoutLinks<'a> {
+    symlinks: BTreeMap<PathBuf, &'a str>,
+    modules: BTreeMap<PathBuf, &'a str>,
+}
+
 fn validate_generated(path: &Path, checkout: &Path) -> Result<()> {
+    validate_tree(path, checkout, None)
+}
+
+// Git deliberately omits .git directories from status, even one created
+// inside an otherwise tracked folder. Inspect the actual directory tree too.
+fn validate_tree(path: &Path, checkout: &Path, links: Option<&CheckoutLinks<'_>>) -> Result<()> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt as _;
-    ensure!(
-        path.starts_with(checkout),
-        "generated path escaped checkout"
-    );
+    ensure!(path.starts_with(checkout), "path escaped checkout");
     let info = fs::symlink_metadata(path)?;
     #[cfg(unix)]
     ensure!(
         info.dev() == fs::metadata(checkout)?.dev(),
-        "nested volume under generated files"
+        "nested volume in checkout"
     );
-    ensure!(plain(&info), "link or reparse point under generated paths");
+    // Git stores the link text verbatim. Its destination can be missing
+    // until submodule init, or entirely outside the provisional checkout.
+    // Never stat, canonicalize or traverse that destination.
+    if info.is_symlink()
+        && let Some(oid) = links.and_then(|s| s.symlinks.get(path))
+    {
+        let target = fs::read_link(path)?;
+        let blob = git(
+            checkout,
+            &[
+                OsStr::new("--no-replace-objects"),
+                OsStr::new("cat-file"),
+                OsStr::new("blob"),
+                OsStr::new(oid),
+            ],
+        )?;
+        ensure!(
+            target.as_os_str().as_encoded_bytes() == blob,
+            "tracked symlink changed: {}",
+            path.display()
+        );
+        return Ok(());
+    }
+    ensure!(plain(&info), "link or reparse point in checkout");
     ensure!(
         info.is_file() || info.is_dir(),
-        "symlink or special file under generated paths"
+        "symlink or special file in checkout"
     );
-    if info.is_dir() {
+    if info.is_dir() && !links.is_some_and(|s| s.modules.contains_key(path)) {
         for entry in fs::read_dir(path)? {
             let entry = entry?;
-            ensure!(
-                entry.file_name() != ".git",
-                "nested repository under generated files"
-            );
-            validate_generated(&entry.path(), checkout)?;
+            if entry.file_name().eq_ignore_ascii_case(".git") {
+                ensure!(
+                    links.is_some() && path == checkout && entry.file_name() == ".git",
+                    "unexpected nested repository"
+                );
+                continue;
+            }
+            validate_tree(&entry.path(), checkout, links)?;
         }
     }
     Ok(())
 }
 
-pub(crate) fn ensure_removable(repo: &Repo, worktree: &Path, initial_head: &str) -> Result<()> {
-    let r = registrations(&repo.main)?
-        .into_iter()
-        .find(|r| canonical_path(&r.path).is_ok_and(|p| p == worktree))
-        .context("unregistered worktree")?;
-    ensure!(!r.locked, "Git worktree is locked");
-    ensure!(
-        git_str(worktree, &["rev-parse", "--verify", "HEAD"])? == initial_head,
-        "checkout head changed (a commit or reset may hold work)"
-    );
-    let indexed = git(
-        worktree,
-        &[
-            OsStr::new("ls-files"),
-            OsStr::new("--stage"),
-            OsStr::new("-z"),
-        ],
-    )?;
-    ensure!(
-        !indexed
-            .split(|x| *x == 0)
-            .any(|entry| entry.starts_with(b"160000 ")),
-        "submodules require manual cleanup; no forced removal"
-    );
-
-    let flags = git(
-        worktree,
-        &[OsStr::new("ls-files"), OsStr::new("-v"), OsStr::new("-z")],
-    )?;
+// Git status can look clean when tracked changes have been hidden in the index.
+pub(crate) fn check_index_flags(worktree: &Path, paths: &[&str]) -> Result<()> {
+    let mut args = vec![
+        OsStr::new("ls-files"),
+        OsStr::new("-v"),
+        OsStr::new("-z"),
+        OsStr::new("--"),
+    ];
+    args.extend(paths.iter().map(OsStr::new));
+    let flags = git(worktree, &args)?;
     ensure!(
         !flags.split(|x| *x == 0).any(|entry| {
             entry
@@ -231,6 +253,22 @@ pub(crate) fn ensure_removable(repo: &Repo, worktree: &Path, initial_head: &str)
         }),
         "index has skip-worktree or assume-unchanged paths"
     );
+    Ok(())
+}
+
+fn index_entries(worktree: &Path) -> Result<Vec<u8>> {
+    git(
+        worktree,
+        &[
+            OsStr::new("ls-files"),
+            OsStr::new("--stage"),
+            OsStr::new("-z"),
+        ],
+    )
+}
+
+fn checked_status(worktree: &Path) -> Result<std::process::Output> {
+    check_index_flags(worktree, &[])?;
     for name in [
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
@@ -240,6 +278,7 @@ pub(crate) fn ensure_removable(repo: &Repo, worktree: &Path, initial_head: &str)
         "sequencer",
         "BISECT_START",
         "index.lock",
+        "HEAD.lock",
     ] {
         let p = PathBuf::from(git_str(
             worktree,
@@ -266,6 +305,28 @@ pub(crate) fn ensure_removable(repo: &Repo, worktree: &Path, initial_head: &str)
         ],
     )?;
     ensure!(raw.status.success(), "Git could not verify checkout status");
+    Ok(raw)
+}
+
+pub(crate) fn ensure_removable(repo: &Repo, worktree: &Path, initial_head: &str) -> Result<()> {
+    let r = registrations(&repo.main)?
+        .into_iter()
+        .find(|r| canonical_path(&r.path).is_ok_and(|p| p == worktree))
+        .context("unregistered worktree")?;
+    ensure!(!r.locked, "Git worktree is locked");
+    ensure!(
+        git_str(worktree, &["rev-parse", "--verify", "HEAD"])? == initial_head,
+        "checkout head changed (a commit or reset may hold work)"
+    );
+    let indexed = index_entries(worktree)?;
+    ensure!(
+        !indexed
+            .split(|x| *x == 0)
+            .any(|entry| entry.starts_with(b"160000 ")),
+        "submodules require manual cleanup; no forced removal"
+    );
+
+    let raw = checked_status(worktree)?;
     let mut ignored_roots = std::collections::BTreeSet::new();
     for entry in raw.stdout.split(|x| *x == 0).filter(|s| !s.is_empty()) {
         ensure!(
@@ -302,4 +363,196 @@ pub(crate) fn remove_previous_snapshot(root: &Path, path: &Path) -> Result<()> {
     validate_generated(path, root)?;
     fs::remove_dir_all(path)?;
     Ok(())
+}
+
+// Only the failure path of the still-locked acquire operation may reach this.
+// Never deinit: it edits the superproject's shared config, and Git still
+// refuses an ordinary removal while the per-worktree modules directory exists.
+pub(crate) fn rollback_acquire(
+    repo: &Repo,
+    worktree: &Path,
+    head: &str,
+    branch: Option<&str>,
+    new_modules: Option<&Path>,
+) -> Result<()> {
+    check_location(repo, worktree)?;
+    let admin = private_git_dir(worktree)?;
+    ensure!(
+        admin.parent() == Some(repo.main_common.join("worktrees").as_path()),
+        "checkout has no private worktree metadata"
+    );
+    let back_pointer = fs::read_to_string(admin.join("gitdir"))?;
+    ensure!(
+        canonical_path(&admin.join(back_pointer.trim_end()))? == worktree.join(".git"),
+        "Git metadata belongs to another checkout"
+    );
+    // HEAD can be reset to its starting commit after creating detached work.
+    // Removing this registration would also remove its private HEAD reflog.
+    let history = git_str(worktree, &["reflog", "show", "--format=%H", "HEAD"])?;
+    ensure!(
+        !history.is_empty() && history.lines().all(|commit| commit == head),
+        "checkout HEAD reflog is missing or contains other commits"
+    );
+    let has_modules = pristine_tree(worktree, &admin, head, branch)?;
+    let registration = registrations(&repo.main)?
+        .into_iter()
+        .find(|entry| canonical_path(&entry.path).is_ok_and(|p| p == worktree))
+        .context("unregistered checkout")?;
+    ensure!(
+        !registration.locked && !registration.prunable && registration.branch.as_deref() == branch,
+        "worktree registration changed or is locked"
+    );
+    if !has_modules {
+        return git_remove(repo, worktree);
+    }
+    ensure!(
+        new_modules == Some(admin.join("modules").as_path()),
+        "module directory predates this initialization or changed location"
+    );
+    // Git requires one --force even for empty modules/ left by an aborted clone.
+    // Never double it: a Git worktree lock must remain authoritative.
+    check_location(repo, worktree)?;
+    git(
+        &repo.main,
+        &[
+            OsStr::new("worktree"),
+            OsStr::new("remove"),
+            OsStr::new("--force"),
+            OsStr::new("--"),
+            worktree.as_os_str(),
+        ],
+    )?;
+    Ok(())
+}
+
+fn private_git_dir(path: &Path) -> Result<PathBuf> {
+    let marker = fs::symlink_metadata(path.join(".git"))?;
+    ensure!(marker.is_file() && plain(&marker), "expected a Git file");
+    let top = git_str(path, &["rev-parse", "--show-toplevel"])?;
+    ensure!(
+        canonical_path(Path::new(&top))? == path,
+        "checkout root changed"
+    );
+    let dir = git_str(path, &["rev-parse", "--absolute-git-dir"])?;
+    canonical_path(Path::new(&dir)).context("invalid worktree Git directory")
+}
+
+// Unlike gc, provisional rollback allows no ignored content, including
+// Library/ and Temp/. Git status alone misses ignored files in a submodule,
+// hidden index edits, and loose files under an unpopulated gitlink.
+fn pristine_tree(path: &Path, admin: &Path, head: &str, branch: Option<&str>) -> Result<bool> {
+    for entry in fs::read_dir(admin)? {
+        let name = entry?.file_name();
+        ensure!(
+            name != "locked" && !name.to_string_lossy().ends_with(".lock"),
+            "operation in progress in {}",
+            admin.display()
+        );
+    }
+    let index = index_entries(path)?;
+    let mut links = CheckoutLinks::default();
+    for record in index
+        .split(|b| *b == 0)
+        .filter(|r| r.starts_with(b"160000 ") || r.starts_with(b"120000 "))
+    {
+        let (header, relative) = std::str::from_utf8(record)?
+            .split_once('\t')
+            .context("invalid checkout link")?;
+        let (mode, oid) = header
+            .strip_suffix(" 0")
+            .and_then(|s| s.split_once(' '))
+            .context("unmerged checkout link")?;
+        ensure!(
+            !oid.is_empty() && oid.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid link object"
+        );
+        let child = path.join(relative);
+        ensure!(
+            child.starts_with(path) && child != path,
+            "unsafe link path: {relative}"
+        );
+        if mode == "120000" {
+            links.symlinks.insert(child, oid);
+        } else {
+            links.modules.insert(child, oid);
+        }
+    }
+    // Check every ancestor of each gitlink before entering a child repository.
+    validate_tree(path, path, Some(&links))?;
+    let mut private_modules = BTreeSet::new();
+    let modules = admin.join("modules");
+    for (child, commit) in &links.modules {
+        let relative = child.strip_prefix(path)?.display();
+        ensure!(
+            plain(&fs::symlink_metadata(child)?) && canonical_path(child)? == *child,
+            "unsafe submodule path: {relative}"
+        );
+        if fs::read_dir(child)?.next().is_none() {
+            continue;
+        }
+        let child_admin = private_git_dir(child)?;
+        ensure!(
+            child_admin.starts_with(&modules) && child_admin != modules,
+            "submodule uses non-private Git metadata: {relative}"
+        );
+        // A private clone can contain a stash or local commits even if it
+        // has returned to the original detached HEAD and a clean status.
+        ensure!(
+            registrations(child)?.len() == 1
+                && git_str(
+                    child,
+                    &[
+                        "rev-list",
+                        "-1",
+                        "--all",
+                        "--reflog",
+                        "--not",
+                        "HEAD",
+                        "--remotes",
+                    ]
+                )?
+                .is_empty(),
+            "submodule contains private history or other worktrees: {relative}"
+        );
+        pristine_tree(child, &child_admin, commit, None)
+            .with_context(|| format!("cannot roll back submodule {relative}"))?;
+        private_modules.insert(child_admin);
+    }
+    let has_modules = verify_modules(&modules, &private_modules)?;
+    ensure!(
+        git_str(path, &["rev-parse", "HEAD"])? == head
+            && git_str(path, &["rev-parse", "--symbolic-full-name", "HEAD"])?
+                == branch.unwrap_or("HEAD"),
+        "checkout HEAD changed"
+    );
+    let raw = checked_status(path)?;
+    ensure!(
+        raw.stdout.is_empty() && raw.stderr.is_empty(),
+        "checkout contains changes, untracked or ignored files, or Git warnings"
+    );
+    editor_closed(path)?;
+    Ok(has_modules && !links.modules.is_empty())
+}
+
+// A failed clone may leave empty directories, including the intermediate
+// parts of a module name such as vendor/tool. Never remove metadata files
+// belonging to a module that was not verified through its checkout.
+fn verify_modules(root: &Path, verified: &BTreeSet<PathBuf>) -> Result<bool> {
+    let info = match fs::symlink_metadata(root) {
+        Ok(info) => info,
+        Err(e) if e.kind() == ErrorKind::NotFound && verified.is_empty() => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        info.is_dir() && plain(&info),
+        "unverified submodule metadata: {}",
+        root.display()
+    );
+    for entry in fs::read_dir(root)? {
+        let path = entry?.path();
+        if !verified.contains(&path) {
+            verify_modules(&path, verified)?;
+        }
+    }
+    Ok(true)
 }

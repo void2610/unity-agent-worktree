@@ -117,15 +117,32 @@ pub(crate) struct Repo {
     meta: PathBuf,
 }
 
+// Git hooks can export the caller's index, checkout and object paths. Keep
+// credentials and user configuration, but let Git discover the target tree.
+fn checkout_command(program: &OsStr) -> Command {
+    let mut command = Command::new(program);
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_PREFIX",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_GRAFT_FILE",
+        "GIT_SHALLOW_FILE",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
+
 fn output(path: &Path, args: &[&OsStr]) -> Result<Output> {
-    Command::new("git")
+    checkout_command(OsStr::new("git"))
         .arg("-C")
         .arg(path)
         .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_COMMON_DIR")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .output()
         .with_context(|| format!("could not run Git at {}", path.display()))
@@ -414,6 +431,7 @@ fn status_clean(path: &Path) -> Result<()> {
 }
 
 fn verify_source_inputs(main: &Path) -> Result<()> {
+    safety::check_index_flags(main, &["Assets", "Packages", "ProjectSettings"])?;
     let ignored = git_str(
         main,
         &[
@@ -522,22 +540,49 @@ fn acquire(
         "invalid Git object name"
     );
     let branch = format!("uaw/{name}");
-    git(
+    let reference = format!("refs/heads/{branch}");
+    let exists = output(
+        &repo.main,
+        &[
+            "show-ref".as_ref(),
+            "--verify".as_ref(),
+            "--quiet".as_ref(),
+            reference.as_ref(),
+        ],
+    )?;
+    ensure!(
+        exists.status.code() == Some(1),
+        "branch {branch} already exists or could not be checked"
+    );
+    let lease = repo.lease(name)?;
+    lease.try_lock().context("session is locked")?;
+    // Keep setup provisional. Never delete or reset a named branch on failure.
+    if let Err(err) = git(
         &repo.main,
         &[
             OsStr::new("worktree"),
             OsStr::new("add"),
-            OsStr::new("-b"),
-            OsStr::new(&branch),
+            OsStr::new("--detach"),
             path.as_os_str(),
             OsStr::new(&sha),
         ],
-    )?;
-    let result = (|| -> Result<()> {
-        if init_submodules {
-            git_str(&path, &["submodule", "update", "--init", "--recursive"])?;
+    ) {
+        // A failing post-checkout hook can leave a registered, detached worktree.
+        if !fs::symlink_metadata(&path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+            && let Err(remove) = safety::rollback_acquire(repo, &path, &sha, None, None)
+        {
+            eprintln!(
+                "could not roll back checkout at {}: {remove:#}; retained for manual review",
+                path.display()
+            );
         }
-        if let Some((snap, source)) = snap {
+        return Err(err).context("could not create checkout");
+    }
+    let mut attached = false;
+    let mut new_modules = None;
+    let result = (|| -> Result<()> {
+        let dst = path.join("Library");
+        if let Some((snap, _)) = &snap {
             ensure!(
                 fingerprint(&path, target)? == snap.fingerprint,
                 "Unity version or package manifest/lock differs; seed a matching project or pass --cold"
@@ -552,10 +597,25 @@ fn acquire(
                 ],
             )?;
             ensure!(ignore.status.success(), "the checkout must ignore Library/");
-            let dst = path.join("Library");
             ensure!(
                 fs::symlink_metadata(&dst).is_err_and(|e| e.kind() == ErrorKind::NotFound),
                 "checkout already has a Library"
+            );
+        }
+        if init_submodules {
+            // A post-checkout hook may already have populated this directory.
+            // Only this invocation's new module store can qualify for rollback.
+            let modules = PathBuf::from(git_str(&path, &["rev-parse", "--absolute-git-dir"])?)
+                .join("modules");
+            if fs::symlink_metadata(&modules).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+                new_modules = Some(modules);
+            }
+            git_str(&path, &["submodule", "update", "--init", "--recursive"])?;
+        }
+        if let Some((snap, source)) = snap {
+            ensure!(
+                !init_submodules || fingerprint(&path, target)? == snap.fingerprint,
+                "Unity inputs changed during submodule setup"
             );
             let stage = tempfile::Builder::new()
                 .prefix(".uaw-library-")
@@ -567,10 +627,26 @@ fn acquire(
             );
             cache::install_library(stage.path(), &dst)?;
         }
+        ensure!(
+            git_str(&path, &["rev-parse", "HEAD"])? == sha
+                && git_str(&path, &["rev-parse", "--symbolic-full-name", "HEAD"])? == "HEAD",
+            "checkout HEAD changed during setup"
+        );
+        git_str(
+            &path,
+            &[
+                "switch",
+                "--no-track",
+                "--no-recurse-submodules",
+                "-c",
+                &branch,
+            ],
+        )?;
+        attached = true;
         state.entries.insert(
             name.to_owned(),
             Entry {
-                initial_head: sha,
+                initial_head: sha.clone(),
                 released_at: None,
             },
         );
@@ -578,16 +654,22 @@ fn acquire(
     })();
     if let Err(err) = result {
         state.entries.remove(name);
-        // A failed setup is not authorization to delete a directory Git considers non-clean.
-        if let Err(remove) = safety::git_remove(repo, &path) {
+        let expected = attached.then_some(reference.as_str());
+        if let Err(remove) =
+            safety::rollback_acquire(repo, &path, &sha, expected, new_modules.as_deref())
+        {
             eprintln!(
-                "could not roll back checkout at {}: {remove:#}",
+                "could not roll back checkout at {}: {remove:#}; retained for manual review",
                 path.display()
             );
         }
-        return Err(err).context(format!(
-            "could not initialize checkout; branch {branch} was retained"
-        ));
+        return if attached {
+            Err(err).context(format!(
+                "could not initialize checkout; branch {branch} was retained"
+            ))
+        } else {
+            Err(err).context("could not initialize checkout")
+        };
     }
     Ok(path)
 }
@@ -680,8 +762,9 @@ fn real_main() -> Result<i32> {
             let (program, args) = command
                 .split_first()
                 .ok_or_else(|| anyhow!("command required"))?;
-            let result = Command::new(program)
+            let result = checkout_command(program)
                 .args(args)
+                .env("PWD", &path)
                 .current_dir(path)
                 .status()?;
             drop(lease);

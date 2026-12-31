@@ -461,3 +461,581 @@ fn windows_refs_clones_aligned_data_and_final_partial_unit() {
     w.write_all(b"private edit").unwrap();
     assert_eq!(fs::read(original).unwrap(), data);
 }
+
+#[test]
+fn run_sets_pwd_for_programs_that_do_not_start_a_shell() {
+    let f = Fixture::new();
+    let tree = f.cold("pwd");
+    let mut cmd = f.command();
+    cmd.env("PWD", &f.repo).args(["run", "pwd", "--"]);
+    #[cfg(unix)]
+    cmd.args(["printenv", "PWD"]);
+    #[cfg(windows)]
+    cmd.args([
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "$env:PWD",
+    ]);
+    let out = cmd.output().unwrap();
+    ok(&out);
+    assert_eq!(Path::new(stdout(&out).trim()), tree);
+}
+
+#[test]
+fn run_ignores_the_callers_checkout_and_index() {
+    let f = Fixture::new();
+    let tree = f.cold("patch");
+    let git_dir = f.repo.join(".git");
+    let in_tree = |args: &[&str]| {
+        let out = f
+            .command()
+            .env("GIT_DIR", &git_dir)
+            .env("GIT_WORK_TREE", &f.repo)
+            .env("GIT_COMMON_DIR", &git_dir)
+            .env("GIT_INDEX_FILE", git_dir.join("index"))
+            .args(["run", "patch", "--", "git"])
+            .args(args)
+            .output()
+            .unwrap();
+        ok(&out);
+        stdout(&out).trim().to_owned()
+    };
+    assert_eq!(in_tree(&["branch", "--show-current"]), "uaw/patch");
+    fs::write(tree.join("Tracked"), "worktree change").unwrap();
+    in_tree(&["add", "--", "Tracked"]);
+    assert_eq!(git(&tree, &["show", ":Tracked"]), "worktree change");
+    assert_eq!(git(&f.repo, &["show", ":Tracked"]), "base");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seed_rejects_hidden_project_edits() {
+    for flag in ["--assume-unchanged", "--skip-worktree"] {
+        let f = Fixture::new();
+        let library = f.repo.join("Library");
+        fs::create_dir(&library).unwrap();
+        fs::write(library.join("ArtifactDB"), "fixture").unwrap();
+        // A local Git setting on an unrelated file is not a Unity import input.
+        git(&f.repo, &["update-index", flag, "Tracked"]);
+        ok(&f.uaw(&["seed"]));
+        let file = "ProjectSettings/ProjectVersion.txt";
+        git(&f.repo, &["update-index", flag, file]);
+        fs::write(f.repo.join(file), "m_EditorVersion: 6000.3.9f1\n").unwrap();
+        assert_eq!(git(&f.repo, &["status", "--porcelain"]), "");
+        let attempt = f.uaw(&["seed"]);
+        assert!(
+            !attempt.status.success(),
+            "accepted an uncommitted Editor version"
+        );
+        assert!(
+            stderr(&attempt).contains(&flag[2..]),
+            "{}",
+            stderr(&attempt)
+        );
+    }
+}
+
+fn add_dependency(f: &Fixture, child: &Fixture) {
+    git(
+        &f.repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            child.repo.to_str().unwrap(),
+            "vendor/child module",
+        ],
+    );
+    git(&f.repo, &["commit", "-qam", "add dependency"]);
+}
+
+fn checkout(f: &Fixture, name: &str) -> PathBuf {
+    f.repo
+        .parent()
+        .unwrap()
+        .join("project has spaces.uaw-worktrees")
+        .join(name)
+}
+
+fn assert_no_checkout(f: &Fixture, name: &str) {
+    let path = checkout(f, name);
+    assert!(!path.exists(), "left checkout at {}", path.display());
+    let registered = git(&f.repo, &["worktree", "list", "--porcelain"]);
+    assert_eq!(registered.matches("worktree ").count(), 1, "{registered}");
+    assert!(
+        git(&f.repo, &["branch", "--list", &format!("uaw/{name}")]).is_empty(),
+        "acquire created a branch before setup completed"
+    );
+}
+
+// A deliberately incompatible seed works even on a cold-only volume.
+fn mismatched_seed(f: &Fixture) {
+    let meta = f.repo.join(".git/unity-agent-worktree");
+    fs::create_dir_all(meta.join("snapshot-test")).unwrap();
+    let state = serde_json::json!({
+        "version": 1,
+        "snapshot": {"directory":"snapshot-test", "fingerprint":"mismatch", "target":"mac"},
+        "entries": {}
+    });
+    fs::write(meta.join("state.json"), state.to_string()).unwrap();
+}
+
+#[test]
+fn mismatched_seed_skips_submodule_setup_and_allows_retry() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    add_dependency(&f, &child);
+    mismatched_seed(&f);
+    let out = f
+        .command()
+        .env("GIT_ALLOW_PROTOCOL", "none")
+        .args([
+            "acquire",
+            "retry",
+            "--target",
+            "mac",
+            "--init-submodules",
+            "--no-gc",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("package manifest/lock differs"),
+        "{}",
+        stderr(&out)
+    );
+    assert_no_checkout(&f, "retry");
+    let retry = f
+        .command()
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .args(["acquire", "retry", "--cold", "--init-submodules", "--no-gc"])
+        .output()
+        .unwrap();
+    ok(&retry);
+    let path = checkout(&f, "retry");
+    assert_eq!(git(&path, &["branch", "--show-current"]), "uaw/retry");
+    assert!(path.join("vendor/child module/Tracked").is_file());
+}
+
+// Fail a local-only submodule update *after* checkout, without racing the
+// process or depending on a platform's cache backend. Git supplies the SHA.
+fn interrupted_update(f: &Fixture, name: &str, change: &str) -> Output {
+    let script = format!(
+        "!set -e; git checkout -q --detach \"$1\"; {change}; echo fixture-interruption >&2; exit 42; :"
+    );
+    git(
+        &f.repo,
+        &["config", "submodule.vendor/child module.update", &script],
+    );
+    let out = f
+        .command()
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .args(["acquire", name, "--cold", "--init-submodules", "--no-gc"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).lines().any(|s| s == "fixture-interruption"),
+        "{}",
+        stderr(&out)
+    );
+    out
+}
+
+#[test]
+fn failed_setup_removes_only_the_pristine_new_submodule_checkout() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    add_dependency(&f, &child);
+    let url = git(&f.repo, &["config", "submodule.vendor/child module.url"]);
+    let out = interrupted_update(&f, "clean", ":");
+    assert_no_checkout(&f, "clean");
+    assert!(
+        !stderr(&out).contains("could not roll back"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        fs::read_to_string(f.repo.join("vendor/child module/Tracked")).unwrap(),
+        "base"
+    );
+    assert_eq!(
+        git(&f.repo, &["config", "submodule.vendor/child module.url"]),
+        url
+    );
+}
+
+#[test]
+fn failed_setup_keeps_hidden_edits_and_locks_in_the_parent_or_child() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    add_dependency(&f, &child);
+    for (name, change) in [
+        (
+            "ignored",
+            "mkdir ../../Library; echo mine > ../../Library/cache",
+        ),
+        ("nestedgit", "git init -q Packages"),
+        ("hidden", "echo mine > .private.local"),
+        ("extra", "echo mine > .secret"),
+        ("changed", "echo mine > Tracked"),
+        (
+            "flag",
+            "git update-index --assume-unchanged Tracked; echo mine > Tracked",
+        ),
+        (
+            "childlock",
+            "touch \"$(git rev-parse --git-path index.lock)\"",
+        ),
+        (
+            "skip",
+            "git -C ../.. update-index --skip-worktree Tracked; echo mine > ../../Tracked",
+        ),
+        ("treelock", "git -C ../.. worktree lock ."),
+        (
+            "metafile",
+            r#"echo mine > "$(git -C ../.. rev-parse --absolute-git-dir)/modules/mine.local""#,
+        ),
+        ("childhead", "git switch -qc private"),
+        (
+            "stash",
+            "echo saved > Tracked; git -c user.name=Fixture -c user.email=test@example.invalid stash -q",
+        ),
+        ("parenthead", "git -C ../.. commit -qm local --allow-empty"),
+        (
+            "newhead",
+            "git -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit -qm local --allow-empty",
+        ),
+    ] {
+        let out = interrupted_update(&f, name, change);
+        let path = checkout(&f, name);
+        assert!(
+            path.join("vendor/child module/Tracked").exists(),
+            "lost {name}: {}",
+            stderr(&out)
+        );
+        let saved = match name {
+            "ignored" => Some(path.join("Library/cache")),
+            "skip" => Some(path.join("Tracked")),
+            "changed" | "flag" => Some(path.join("vendor/child module/Tracked")),
+            "hidden" => Some(path.join("vendor/child module/.private.local")),
+            "extra" => Some(path.join("vendor/child module/.secret")),
+            _ => None,
+        };
+        if let Some(file) = saved {
+            assert_eq!(fs::read_to_string(file).unwrap().trim(), "mine");
+        }
+        assert!(
+            stderr(&out).contains("could not roll back"),
+            "{name}: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
+fn recursive_setup_checks_grandchildren_and_preserves_ignored_files() {
+    let grandchild = Fixture::new();
+    let child = Fixture::new();
+    let f = Fixture::new();
+    add_dependency(&child, &grandchild);
+    add_dependency(&f, &child);
+    let init = "git submodule update --init --recursive";
+    interrupted_update(&f, "nestedclean", init);
+    assert_no_checkout(&f, "nestedclean");
+    interrupted_update(
+        &f,
+        "nesteddirty",
+        &format!("{init}; echo mine > 'vendor/child module/.private.local'"),
+    );
+    let saved =
+        checkout(&f, "nesteddirty").join("vendor/child module/vendor/child module/.private.local");
+    assert_eq!(fs::read_to_string(saved).unwrap().trim(), "mine");
+}
+
+#[test]
+fn acquisition_never_reuses_an_existing_branch() {
+    let f = Fixture::new();
+    git(&f.repo, &["branch", "uaw/existing"]);
+    let before = git(&f.repo, &["rev-parse", "uaw/existing"]);
+    git(&f.repo, &["commit", "-qm", "later", "--allow-empty"]);
+    let out = f.uaw(&["acquire", "existing", "--cold", "--no-gc"]);
+    assert!(!out.status.success());
+    assert!(!checkout(&f, "existing").exists());
+    assert_eq!(git(&f.repo, &["rev-parse", "uaw/existing"]), before);
+}
+
+#[test]
+fn aborted_clone_leaves_no_empty_modules_directory_or_branch() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    add_dependency(&f, &child);
+    let out = f
+        .command()
+        .env("GIT_ALLOW_PROTOCOL", "none")
+        .args([
+            "acquire",
+            "denied",
+            "--cold",
+            "--init-submodules",
+            "--no-gc",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "the fixture must reject local clones"
+    );
+    assert_no_checkout(&f, "denied");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn hydration_failure_after_a_successful_submodule_update_is_rolled_back() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    add_dependency(&f, &child);
+    fs::create_dir(f.repo.join("Library")).unwrap();
+    fs::write(f.repo.join("Library/ArtifactDB"), "donor").unwrap();
+    ok(&f.uaw(&["seed"]));
+    let meta = f.repo.join(".git/unity-agent-worktree");
+    let state = fs::read(meta.join("state.json")).unwrap();
+    let snapshot: serde_json::Value = serde_json::from_slice(&state).unwrap();
+    let dir = meta.join(snapshot["snapshot"]["directory"].as_str().unwrap());
+    std::os::unix::fs::symlink(f.repo.join("Tracked"), dir.join("Artifacts")).unwrap();
+    let out = f
+        .command()
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .args(["acquire", "badcache", "--init-submodules", "--no-gc"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("refusing symlink"),
+        "{}",
+        stderr(&out)
+    );
+    assert_no_checkout(&f, "badcache");
+    assert_eq!(fs::read(meta.join("state.json")).unwrap(), state);
+    assert_eq!(fs::read_to_string(f.repo.join("Tracked")).unwrap(), "base");
+}
+
+#[cfg(unix)]
+fn track_link(f: &Fixture, name: &str, target: &Path) {
+    git(&f.repo, &["config", "core.symlinks", "true"]);
+    std::os::unix::fs::symlink(target, f.repo.join(name)).unwrap();
+    git(&f.repo, &["add", "--", name]);
+    git(&f.repo, &["commit", "-qm", "track symlink"]);
+    assert!(git(&f.repo, &["ls-files", "--stage", "--", name]).starts_with("120000 "));
+}
+
+#[cfg(unix)]
+#[test]
+fn seed_mismatch_rolls_back_dangling_tracked_links_to_an_uninitialized_module() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    add_dependency(&f, &child);
+    fs::create_dir(f.repo.join(".github")).unwrap();
+    track_link(
+        &f,
+        ".editorconfig",
+        Path::new("vendor/child module/Tracked"),
+    );
+    track_link(
+        &f,
+        ".github/CODEOWNERS",
+        Path::new("../vendor/child module/Tracked"),
+    );
+    mismatched_seed(&f);
+    let out = f
+        .command()
+        .env("GIT_ALLOW_PROTOCOL", "none")
+        .args([
+            "acquire",
+            "dangling",
+            "--target",
+            "mac",
+            "--init-submodules",
+            "--no-gc",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("package manifest/lock differs"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        !stderr(&out).contains("could not roll back"),
+        "{}",
+        stderr(&out)
+    );
+    assert_no_checkout(&f, "dangling");
+    assert_eq!(
+        fs::read_to_string(f.repo.join(".editorconfig")).unwrap(),
+        "base"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_checks_tracked_module_symlinks_as_leaves_without_following_them() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    let outside = Fixture::new();
+    track_link(&child, "outside", &outside.repo);
+    track_link(&child, "dangling", Path::new("no such file\n"));
+    add_dependency(&f, &child);
+    let out = interrupted_update(&f, "links", ":");
+    assert!(
+        !stderr(&out).contains("could not roll back"),
+        "{}",
+        stderr(&out)
+    );
+    assert_no_checkout(&f, "links");
+    assert_eq!(
+        fs::read_to_string(outside.repo.join("Tracked")).unwrap(),
+        "base"
+    );
+    assert!(outside.repo.join(".git/HEAD").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_preserves_new_modified_ignored_and_hidden_symlinks() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    track_link(&child, "link", Path::new("Tracked"));
+    add_dependency(&f, &child);
+    for (name, change, leaf) in [
+        ("newlink", "ln -s mine new", "new"),
+        ("ignoredlink", "ln -s mine .ignored.local", ".ignored.local"),
+        ("editedlink", "ln -sfn mine link", "link"),
+        ("stagedlink", "ln -sfn mine link; git add link", "link"),
+        (
+            "hiddenlink",
+            "git update-index --assume-unchanged link; ln -sfn mine link",
+            "link",
+        ),
+        (
+            "skippedlink",
+            "git update-index --skip-worktree link; ln -sfn mine link",
+            "link",
+        ),
+        ("typelink", "rm Tracked; ln -s mine Tracked", "Tracked"),
+    ] {
+        let out = interrupted_update(&f, name, change);
+        assert!(
+            stderr(&out).contains("could not roll back"),
+            "{name}: {}",
+            stderr(&out)
+        );
+        let saved = checkout(&f, name).join("vendor/child module").join(leaf);
+        assert_eq!(fs::read_link(saved).unwrap(), Path::new("mine"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn collection_still_rejects_symlinks_under_generated_directories() {
+    let f = Fixture::new();
+    let path = f.cold("generatedlink");
+    fs::create_dir(path.join("Library")).unwrap();
+    let link = path.join("Library/unsafe");
+    std::os::unix::fs::symlink("../Tracked", &link).unwrap();
+    ok(&f.uaw(&["release", "generatedlink"]));
+    let out = f.apply();
+    ok(&out);
+    assert!(
+        stderr(&out).contains("link or reparse point"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(fs::read_link(link).unwrap(), Path::new("../Tracked"));
+}
+
+#[cfg(unix)]
+fn post_checkout_hook(f: &Fixture, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let hooks = f.repo.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("post-checkout");
+    fs::write(&hook, format!("#!/bin/sh\nset -e\n{script}\n")).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    git(
+        &f.repo,
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_post_checkout_hook_rolls_back_a_pristine_checkout_and_allows_retry() {
+    let f = Fixture::new();
+    post_checkout_hook(&f, "exit 42");
+    let out = f.uaw(&["acquire", "hook", "--cold", "--no-gc"]);
+    assert!(!out.status.success());
+    assert_no_checkout(&f, "hook");
+    git(&f.repo, &["config", "core.hooksPath", "/dev/null"]);
+    assert!(f.cold("hook").is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_post_checkout_hook_preserves_changed_files() {
+    let f = Fixture::new();
+    post_checkout_hook(&f, "echo mine > Tracked; exit 42");
+    let out = f.uaw(&["acquire", "hookdirty", "--cold", "--no-gc"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("retained for manual review"));
+    assert_eq!(
+        fs::read_to_string(checkout(&f, "hookdirty").join("Tracked"))
+            .unwrap()
+            .trim(),
+        "mine"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_preserves_detached_parent_commits_after_reset() {
+    let f = Fixture::new();
+    mismatched_seed(&f);
+    post_checkout_hook(
+        &f,
+        "echo mine > draft.txt; git add draft.txt; git commit -qm private-work; git reset -q --hard \"$2\"",
+    );
+    let out = f.uaw(&["acquire", "reflog", "--target", "mac", "--no-gc"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("HEAD reflog"), "{}", stderr(&out));
+    let path = checkout(&f, "reflog");
+    let private_commit = git(&path, &["rev-parse", "HEAD@{1}"]);
+    assert_eq!(
+        git(&path, &["show", &format!("{private_commit}:draft.txt")]),
+        "mine"
+    );
+    assert_eq!(
+        git(&path, &["rev-parse", "HEAD"]),
+        git(&f.repo, &["rev-parse", "main"])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_preserves_checkout_when_parent_reflog_cannot_be_verified() {
+    let f = Fixture::new();
+    post_checkout_hook(
+        &f,
+        "rm -f \"$(git rev-parse --git-path logs/HEAD)\"; exit 42",
+    );
+    let out = f.uaw(&["acquire", "missinglog", "--cold", "--no-gc"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("HEAD reflog"), "{}", stderr(&out));
+    assert!(checkout(&f, "missinglog").is_dir());
+}
