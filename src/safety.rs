@@ -267,6 +267,37 @@ fn index_entries(worktree: &Path) -> Result<Vec<u8>> {
     )
 }
 
+fn checkout_links<'a>(path: &Path, index: &'a [u8]) -> Result<CheckoutLinks<'a>> {
+    let mut links = CheckoutLinks::default();
+    for record in index
+        .split(|b| *b == 0)
+        .filter(|r| r.starts_with(b"160000 ") || r.starts_with(b"120000 "))
+    {
+        let (header, relative) = std::str::from_utf8(record)?
+            .split_once('\t')
+            .context("invalid checkout link")?;
+        let (mode, oid) = header
+            .strip_suffix(" 0")
+            .and_then(|s| s.split_once(' '))
+            .context("unmerged checkout link")?;
+        ensure!(
+            !oid.is_empty() && oid.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid link object"
+        );
+        let child = path.join(relative);
+        ensure!(
+            child.starts_with(path) && child != path,
+            "unsafe link path: {relative}"
+        );
+        if mode == "120000" {
+            links.symlinks.insert(child, oid);
+        } else {
+            links.modules.insert(child, oid);
+        }
+    }
+    Ok(links)
+}
+
 fn checked_status(worktree: &Path) -> Result<std::process::Output> {
     check_index_flags(worktree, &[])?;
     for name in [
@@ -308,6 +339,59 @@ fn checked_status(worktree: &Path) -> Result<std::process::Output> {
     Ok(raw)
 }
 
+pub(crate) fn verify_import_tree(main: &Path) -> Result<()> {
+    let index = index_entries(main)?;
+    let links = checkout_links(main, &index)?;
+    let inputs = ["Assets", "Packages", "ProjectSettings"];
+    for name in inputs {
+        let root = main.join(name);
+        match fs::symlink_metadata(&root) {
+            Ok(_) => validate_tree(&root, main, Some(&links))?,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    for (child, commit) in &links.modules {
+        if inputs.iter().any(|name| child.starts_with(main.join(name))) {
+            verify_import_module(child, commit)?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_import_module(path: &Path, commit: &str) -> Result<()> {
+    ensure!(
+        plain(&fs::symlink_metadata(path)?) && canonical_path(path)? == path,
+        "unsafe Unity input submodule: {}",
+        path.display()
+    );
+    let top = git_str(path, &["rev-parse", "--show-toplevel"])?;
+    ensure!(
+        canonical_path(Path::new(&top))? == path,
+        "Unity input submodule is not initialized: {}",
+        path.display()
+    );
+    ensure!(
+        git_str(path, &["rev-parse", "HEAD"])? == commit,
+        "Unity input submodule commit differs: {}",
+        path.display()
+    );
+    let status = checked_status(path)
+        .with_context(|| format!("cannot verify Unity input submodule {}", path.display()))?;
+    ensure!(
+        status.stdout.is_empty() && status.stderr.is_empty(),
+        "Unity input submodule contains changed, untracked, ignored files or warnings: {}",
+        path.display()
+    );
+    let index = index_entries(path)?;
+    let links = checkout_links(path, &index)?;
+    validate_tree(path, path, Some(&links))?;
+    for (child, commit) in &links.modules {
+        verify_import_module(child, commit)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn ensure_removable(repo: &Repo, worktree: &Path, initial_head: &str) -> Result<()> {
     let r = registrations(&repo.main)?
         .into_iter()
@@ -318,15 +402,20 @@ pub(crate) fn ensure_removable(repo: &Repo, worktree: &Path, initial_head: &str)
         git_str(worktree, &["rev-parse", "--verify", "HEAD"])? == initial_head,
         "checkout head changed (a commit or reset may hold work)"
     );
+    worktree_admin(repo, worktree)?;
+    verify_head_reflog(worktree, initial_head)?;
     let indexed = index_entries(worktree)?;
+    let links = checkout_links(worktree, &indexed)?;
     ensure!(
-        !indexed
-            .split(|x| *x == 0)
-            .any(|entry| entry.starts_with(b"160000 ")),
+        links.modules.is_empty(),
         "submodules require manual cleanup; no forced removal"
     );
 
     let raw = checked_status(worktree)?;
+    ensure!(
+        raw.stderr.is_empty(),
+        "Git emitted a checkout status warning"
+    );
     let mut ignored_roots = std::collections::BTreeSet::new();
     for entry in raw.stdout.split(|x| *x == 0).filter(|s| !s.is_empty()) {
         ensure!(
@@ -345,12 +434,14 @@ pub(crate) fn ensure_removable(repo: &Repo, worktree: &Path, initial_head: &str)
     }
     for root in ignored_roots {
         let generated = worktree.join(root);
+        let info = fs::symlink_metadata(&generated)?;
         ensure!(
-            fs::symlink_metadata(&generated)?.is_dir(),
+            info.is_dir() && plain(&info),
             "generated directory is not a real directory"
         );
-        validate_generated(&generated, worktree)?;
     }
+    // The ordinary Git status deliberately hides nested .git metadata.
+    validate_tree(worktree, worktree, Some(&links))?;
     editor_closed(worktree)?;
     Ok(())
 }
@@ -375,24 +466,8 @@ pub(crate) fn rollback_acquire(
     branch: Option<&str>,
     new_modules: Option<&Path>,
 ) -> Result<()> {
-    check_location(repo, worktree)?;
-    let admin = private_git_dir(worktree)?;
-    ensure!(
-        admin.parent() == Some(repo.main_common.join("worktrees").as_path()),
-        "checkout has no private worktree metadata"
-    );
-    let back_pointer = fs::read_to_string(admin.join("gitdir"))?;
-    ensure!(
-        canonical_path(&admin.join(back_pointer.trim_end()))? == worktree.join(".git"),
-        "Git metadata belongs to another checkout"
-    );
-    // HEAD can be reset to its starting commit after creating detached work.
-    // Removing this registration would also remove its private HEAD reflog.
-    let history = git_str(worktree, &["reflog", "show", "--format=%H", "HEAD"])?;
-    ensure!(
-        !history.is_empty() && history.lines().all(|commit| commit == head),
-        "checkout HEAD reflog is missing or contains other commits"
-    );
+    let admin = worktree_admin(repo, worktree)?;
+    verify_head_reflog(worktree, head)?;
     let has_modules = pristine_tree(worktree, &admin, head, branch)?;
     let registration = registrations(&repo.main)?
         .into_iter()
@@ -425,6 +500,46 @@ pub(crate) fn rollback_acquire(
     Ok(())
 }
 
+fn worktree_admin(repo: &Repo, worktree: &Path) -> Result<PathBuf> {
+    check_location(repo, worktree)?;
+    let admin = private_git_dir(worktree)?;
+    ensure!(
+        admin.parent() == Some(repo.main_common.join("worktrees").as_path()),
+        "checkout has no private worktree metadata"
+    );
+    let back_pointer = fs::read_to_string(admin.join("gitdir"))?;
+    ensure!(
+        canonical_path(&admin.join(back_pointer.trim_end()))? == worktree.join(".git"),
+        "Git metadata belongs to another checkout"
+    );
+    Ok(admin)
+}
+
+fn verify_head_reflog(worktree: &Path, head: &str) -> Result<()> {
+    // Resetting to the starting commit can leave private commits in HEAD's reflog.
+    let history = git_str(worktree, &["reflog", "show", "--format=%H", "HEAD"])?;
+    ensure!(
+        !history.is_empty() && history.lines().all(|commit| commit == head),
+        "checkout HEAD reflog is missing or contains other commits"
+    );
+    // Worktree-only refs disappear with its private Git directory, unlike branch refs.
+    ensure!(
+        git_str(
+            worktree,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/worktree",
+                "refs/bisect",
+                "refs/rewritten"
+            ]
+        )?
+        .is_empty(),
+        "checkout contains worktree-private refs"
+    );
+    Ok(())
+}
+
 fn private_git_dir(path: &Path) -> Result<PathBuf> {
     let marker = fs::symlink_metadata(path.join(".git"))?;
     ensure!(marker.is_file() && plain(&marker), "expected a Git file");
@@ -450,33 +565,7 @@ fn pristine_tree(path: &Path, admin: &Path, head: &str, branch: Option<&str>) ->
         );
     }
     let index = index_entries(path)?;
-    let mut links = CheckoutLinks::default();
-    for record in index
-        .split(|b| *b == 0)
-        .filter(|r| r.starts_with(b"160000 ") || r.starts_with(b"120000 "))
-    {
-        let (header, relative) = std::str::from_utf8(record)?
-            .split_once('\t')
-            .context("invalid checkout link")?;
-        let (mode, oid) = header
-            .strip_suffix(" 0")
-            .and_then(|s| s.split_once(' '))
-            .context("unmerged checkout link")?;
-        ensure!(
-            !oid.is_empty() && oid.bytes().all(|b| b.is_ascii_hexdigit()),
-            "invalid link object"
-        );
-        let child = path.join(relative);
-        ensure!(
-            child.starts_with(path) && child != path,
-            "unsafe link path: {relative}"
-        );
-        if mode == "120000" {
-            links.symlinks.insert(child, oid);
-        } else {
-            links.modules.insert(child, oid);
-        }
-    }
+    let links = checkout_links(path, &index)?;
     // Check every ancestor of each gitlink before entering a child repository.
     validate_tree(path, path, Some(&links))?;
     let mut private_modules = BTreeSet::new();

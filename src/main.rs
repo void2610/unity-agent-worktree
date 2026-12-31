@@ -418,6 +418,10 @@ fn status_clean(path: &Path) -> Result<()> {
         git_str(
             path,
             &[
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.untrackedCache=false",
                 "status",
                 "--porcelain=v1",
                 "--untracked-files=all",
@@ -449,6 +453,7 @@ fn verify_source_inputs(main: &Path) -> Result<()> {
         ignored.is_empty(),
         "ignored content inside Assets, Packages or ProjectSettings could poison the Unity cache"
     );
+    safety::verify_import_tree(main)?;
     Ok(())
 }
 
@@ -680,7 +685,7 @@ fn gc(repo: &Repo, state: &mut State, apply: bool, grace_minutes: u64) -> Result
     let mut failures = 0;
     for name in names {
         let entry = state.entries[&name].clone();
-        let outcome = (|| -> Result<()> {
+        let outcome = (|| -> Result<(File, Option<PathBuf>)> {
             let since = entry.released_at.context("session is not released")?;
             ensure!(
                 current_time
@@ -690,27 +695,61 @@ fn gc(repo: &Repo, state: &mut State, apply: bool, grace_minutes: u64) -> Result
             );
             let lease = repo.lease(&name)?;
             lease.try_lock().context("session is locked")?;
+            let expected = repo.worktrees.join(&name);
+            if fs::symlink_metadata(&expected).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+                // A manual removal or failed state write can leave a released entry.
+                // Never prune Git registrations or forget a path that still exists.
+                let branch = format!("refs/heads/uaw/{name}");
+                ensure!(
+                    !safety::registrations(&repo.main)?.iter().any(|r| {
+                        r.path == expected || r.branch.as_deref() == Some(branch.as_str())
+                    }),
+                    "missing checkout still has a Git registration"
+                );
+                return Ok((lease, None));
+            }
             let path = repo.entry_path(&name)?;
             safety::ensure_removable(repo, &path, &entry.initial_head)?;
-            if apply {
-                if let Err(err) = safety::git_remove(repo, &path) {
-                    failures += 1;
-                    return Err(err);
-                }
-                state.entries.remove(&name);
-                repo.save(state)?;
-                eprintln!("removed {name} (branch retained)");
-            } else {
-                println!("eligible\t{name}");
-            }
-            Ok(())
+            Ok((lease, Some(path)))
         })();
-        if let Err(reason) = outcome {
-            if apply {
-                eprintln!("kept {name}: {reason:#}");
-            } else {
-                println!("kept\t{name}\t{reason:#}");
+        let (_lease, candidate) = match outcome {
+            Ok(candidate) => candidate,
+            Err(reason) => {
+                if apply {
+                    eprintln!("kept {name}: {reason:#}");
+                } else {
+                    println!("kept\t{name}\t{reason:#}");
+                }
+                continue;
             }
+        };
+        if !apply {
+            if candidate.is_some() {
+                println!("eligible\t{name}");
+            } else {
+                println!("stale\t{name}\tcheckout and registration are absent");
+            }
+            continue;
+        }
+        if let Some(path) = candidate {
+            // Do not begin an irreversible removal if the registry is not writable.
+            repo.save(state)
+                .context("cannot persist registry; refusing checkout removal")?;
+            if let Err(reason) = safety::git_remove(repo, &path) {
+                failures += 1;
+                eprintln!("kept {name}: {reason:#}");
+                continue;
+            }
+            state.entries.remove(&name);
+            repo.save(state).with_context(|| format!(
+                "removed {name} (branch retained), but could not save registry; retry gc after restoring state access"
+            ))?;
+            eprintln!("removed {name} (branch retained)");
+        } else {
+            state.entries.remove(&name);
+            repo.save(state)
+                .with_context(|| format!("cannot forget stale registry entry {name}"))?;
+            eprintln!("forgot stale entry {name} (branch retained)");
         }
     }
     ensure!(failures == 0, "{failures} Git removals failed");
