@@ -39,7 +39,11 @@ The snapshot takes an allowlist of import caches: Asset Database, artifacts/Data
 
 The tool checks only its own registered worktrees. A candidate must be released, past the configured grace period, on its original branch and commit, have no Git operation or session lease in flight, and have no detected live Unity Editor. Tracked changes, untracked files, and ignored files outside `Library/`, `Logs/`, `Temp/` and `obj/` block removal. Those four directories are treated as generated and discardable: do not keep work in them. Nested repositories, links, and nested volumes inside them also block cleanup. A named branch is never deleted.
 
-Repositories with submodules are supported for checkout, but their worktrees are intentionally retained by automatic cleanup. Git may require force to remove a worktree containing submodules, which this CLI never uses. A crash, ambiguous editor/process check, or changed checkout should leave the worktree for manual review. The leases coordinate callers of this tool; they do not lock out independent apps or manual Git edits. Do not run automatic cleanup concurrently with manual use of a released worktree.
+Automatic collection retains worktrees containing submodules and never uses force.
+
+During `acquire`, the provisional checkout starts detached. Warm-cache checks run before submodule initialization. The tool creates `uaw/<name>` only after checkout and cache setup succeed. If setup fails, rollback checks the original commit, locks, index flags, private Git directories, and working files recursively. Even ignored files under `Library/` prevent rollback. Git requires a single `--force` to remove a new checkout with private submodule metadata, including an empty `modules/` left by a failed clone. Only the failed acquisition that started initialization may use that exception, while holding its lease. A Git worktree lock still blocks removal.
+
+A crash, ambiguous editor/process check, or changed checkout should leave the worktree for manual review. The leases coordinate callers of this tool; they do not lock out independent apps or manual Git edits. Do not run automatic cleanup concurrently with manual use of a released worktree.
 
 ## Development
 

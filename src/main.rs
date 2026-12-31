@@ -540,22 +540,38 @@ fn acquire(
         "invalid Git object name"
     );
     let branch = format!("uaw/{name}");
+    let reference = format!("refs/heads/{branch}");
+    let exists = output(
+        &repo.main,
+        &[
+            "show-ref".as_ref(),
+            "--verify".as_ref(),
+            "--quiet".as_ref(),
+            reference.as_ref(),
+        ],
+    )?;
+    ensure!(
+        exists.status.code() == Some(1),
+        "branch {branch} already exists or could not be checked"
+    );
+    let lease = repo.lease(name)?;
+    lease.try_lock().context("session is locked")?;
+    // Keep setup provisional. Never delete or reset a named branch on failure.
     git(
         &repo.main,
         &[
             OsStr::new("worktree"),
             OsStr::new("add"),
-            OsStr::new("-b"),
-            OsStr::new(&branch),
+            OsStr::new("--detach"),
             path.as_os_str(),
             OsStr::new(&sha),
         ],
     )?;
+    let mut attached = false;
+    let mut new_modules = None;
     let result = (|| -> Result<()> {
-        if init_submodules {
-            git_str(&path, &["submodule", "update", "--init", "--recursive"])?;
-        }
-        if let Some((snap, source)) = snap {
+        let dst = path.join("Library");
+        if let Some((snap, _)) = &snap {
             ensure!(
                 fingerprint(&path, target)? == snap.fingerprint,
                 "Unity version or package manifest/lock differs; seed a matching project or pass --cold"
@@ -570,10 +586,25 @@ fn acquire(
                 ],
             )?;
             ensure!(ignore.status.success(), "the checkout must ignore Library/");
-            let dst = path.join("Library");
             ensure!(
                 fs::symlink_metadata(&dst).is_err_and(|e| e.kind() == ErrorKind::NotFound),
                 "checkout already has a Library"
+            );
+        }
+        if init_submodules {
+            // A post-checkout hook may already have populated this directory.
+            // Only this invocation's new module store can qualify for rollback.
+            let modules = PathBuf::from(git_str(&path, &["rev-parse", "--absolute-git-dir"])?)
+                .join("modules");
+            if fs::symlink_metadata(&modules).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+                new_modules = Some(modules);
+            }
+            git_str(&path, &["submodule", "update", "--init", "--recursive"])?;
+        }
+        if let Some((snap, source)) = snap {
+            ensure!(
+                !init_submodules || fingerprint(&path, target)? == snap.fingerprint,
+                "Unity inputs changed during submodule setup"
             );
             let stage = tempfile::Builder::new()
                 .prefix(".uaw-library-")
@@ -585,10 +616,26 @@ fn acquire(
             );
             cache::install_library(stage.path(), &dst)?;
         }
+        ensure!(
+            git_str(&path, &["rev-parse", "HEAD"])? == sha
+                && git_str(&path, &["rev-parse", "--symbolic-full-name", "HEAD"])? == "HEAD",
+            "checkout HEAD changed during setup"
+        );
+        git_str(
+            &path,
+            &[
+                "switch",
+                "--no-track",
+                "--no-recurse-submodules",
+                "-c",
+                &branch,
+            ],
+        )?;
+        attached = true;
         state.entries.insert(
             name.to_owned(),
             Entry {
-                initial_head: sha,
+                initial_head: sha.clone(),
                 released_at: None,
             },
         );
@@ -596,16 +643,22 @@ fn acquire(
     })();
     if let Err(err) = result {
         state.entries.remove(name);
-        // A failed setup is not authorization to delete a directory Git considers non-clean.
-        if let Err(remove) = safety::git_remove(repo, &path) {
+        let expected = attached.then_some(reference.as_str());
+        if let Err(remove) =
+            safety::rollback_acquire(repo, &path, &sha, expected, new_modules.as_deref())
+        {
             eprintln!(
-                "could not roll back checkout at {}: {remove:#}",
+                "could not roll back checkout at {}: {remove:#}; retained for manual review",
                 path.display()
             );
         }
-        return Err(err).context(format!(
-            "could not initialize checkout; branch {branch} was retained"
-        ));
+        return if attached {
+            Err(err).context(format!(
+                "could not initialize checkout; branch {branch} was retained"
+            ))
+        } else {
+            Err(err).context("could not initialize checkout")
+        };
     }
     Ok(path)
 }

@@ -536,3 +536,287 @@ fn seed_rejects_hidden_project_edits() {
         );
     }
 }
+
+fn add_dependency(f: &Fixture, child: &Fixture) {
+    git(
+        &f.repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            child.repo.to_str().unwrap(),
+            "vendor/child module",
+        ],
+    );
+    git(&f.repo, &["commit", "-qam", "add dependency"]);
+}
+
+fn checkout(f: &Fixture, name: &str) -> PathBuf {
+    f.repo
+        .parent()
+        .unwrap()
+        .join("project has spaces.uaw-worktrees")
+        .join(name)
+}
+
+fn assert_no_checkout(f: &Fixture, name: &str) {
+    let path = checkout(f, name);
+    assert!(!path.exists(), "left checkout at {}", path.display());
+    let registered = git(&f.repo, &["worktree", "list", "--porcelain"]);
+    assert_eq!(registered.matches("worktree ").count(), 1, "{registered}");
+    assert!(
+        git(&f.repo, &["branch", "--list", &format!("uaw/{name}")]).is_empty(),
+        "acquire created a branch before setup completed"
+    );
+}
+
+#[test]
+fn mismatched_seed_skips_submodule_setup_and_allows_retry() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    add_dependency(&f, &child);
+    // A deliberately incompatible seed works even on a cold-only volume.
+    let meta = f.repo.join(".git/unity-agent-worktree");
+    fs::create_dir_all(meta.join("snapshot-test")).unwrap();
+    let state = serde_json::json!({
+        "version": 1,
+        "snapshot": {"directory":"snapshot-test", "fingerprint":"mismatch", "target":"mac"},
+        "entries": {}
+    });
+    fs::write(meta.join("state.json"), state.to_string()).unwrap();
+    let out = f
+        .command()
+        .env("GIT_ALLOW_PROTOCOL", "none")
+        .args([
+            "acquire",
+            "retry",
+            "--target",
+            "mac",
+            "--init-submodules",
+            "--no-gc",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("package manifest/lock differs"),
+        "{}",
+        stderr(&out)
+    );
+    assert_no_checkout(&f, "retry");
+    let retry = f
+        .command()
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .args(["acquire", "retry", "--cold", "--init-submodules", "--no-gc"])
+        .output()
+        .unwrap();
+    ok(&retry);
+    let path = checkout(&f, "retry");
+    assert_eq!(git(&path, &["branch", "--show-current"]), "uaw/retry");
+    assert!(path.join("vendor/child module/Tracked").is_file());
+}
+
+// Fail a local-only submodule update *after* checkout, without racing the
+// process or depending on a platform's cache backend. Git supplies the SHA.
+fn interrupted_update(f: &Fixture, name: &str, change: &str) -> Output {
+    let script = format!(
+        "!set -e; git checkout -q --detach \"$1\"; {change}; echo fixture-interruption >&2; exit 42; :"
+    );
+    git(
+        &f.repo,
+        &["config", "submodule.vendor/child module.update", &script],
+    );
+    let out = f
+        .command()
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .args(["acquire", name, "--cold", "--init-submodules", "--no-gc"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).lines().any(|s| s == "fixture-interruption"),
+        "{}",
+        stderr(&out)
+    );
+    out
+}
+
+#[test]
+fn failed_setup_removes_only_the_pristine_new_submodule_checkout() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    add_dependency(&f, &child);
+    let url = git(&f.repo, &["config", "submodule.vendor/child module.url"]);
+    let out = interrupted_update(&f, "clean", ":");
+    assert_no_checkout(&f, "clean");
+    assert!(
+        !stderr(&out).contains("could not roll back"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        fs::read_to_string(f.repo.join("vendor/child module/Tracked")).unwrap(),
+        "base"
+    );
+    assert_eq!(
+        git(&f.repo, &["config", "submodule.vendor/child module.url"]),
+        url
+    );
+}
+
+#[test]
+fn failed_setup_keeps_hidden_edits_and_locks_in_the_parent_or_child() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    add_dependency(&f, &child);
+    for (name, change) in [
+        (
+            "ignored",
+            "mkdir ../../Library; echo mine > ../../Library/cache",
+        ),
+        ("nestedgit", "git init -q Packages"),
+        ("hidden", "echo mine > .private.local"),
+        ("extra", "echo mine > .secret"),
+        ("changed", "echo mine > Tracked"),
+        (
+            "flag",
+            "git update-index --assume-unchanged Tracked; echo mine > Tracked",
+        ),
+        (
+            "childlock",
+            "touch \"$(git rev-parse --git-path index.lock)\"",
+        ),
+        (
+            "skip",
+            "git -C ../.. update-index --skip-worktree Tracked; echo mine > ../../Tracked",
+        ),
+        ("treelock", "git -C ../.. worktree lock ."),
+        (
+            "metafile",
+            r#"echo mine > "$(git -C ../.. rev-parse --absolute-git-dir)/modules/mine.local""#,
+        ),
+        ("childhead", "git switch -qc private"),
+        (
+            "stash",
+            "echo saved > Tracked; git -c user.name=Fixture -c user.email=test@example.invalid stash -q",
+        ),
+        ("parenthead", "git -C ../.. commit -qm local --allow-empty"),
+        (
+            "newhead",
+            "git -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit -qm local --allow-empty",
+        ),
+    ] {
+        let out = interrupted_update(&f, name, change);
+        let path = checkout(&f, name);
+        assert!(
+            path.join("vendor/child module/Tracked").exists(),
+            "lost {name}: {}",
+            stderr(&out)
+        );
+        let saved = match name {
+            "ignored" => Some(path.join("Library/cache")),
+            "skip" => Some(path.join("Tracked")),
+            "changed" | "flag" => Some(path.join("vendor/child module/Tracked")),
+            "hidden" => Some(path.join("vendor/child module/.private.local")),
+            "extra" => Some(path.join("vendor/child module/.secret")),
+            _ => None,
+        };
+        if let Some(file) = saved {
+            assert_eq!(fs::read_to_string(file).unwrap().trim(), "mine");
+        }
+        assert!(
+            stderr(&out).contains("could not roll back"),
+            "{name}: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
+fn recursive_setup_checks_grandchildren_and_preserves_ignored_files() {
+    let grandchild = Fixture::new();
+    let child = Fixture::new();
+    let f = Fixture::new();
+    add_dependency(&child, &grandchild);
+    add_dependency(&f, &child);
+    let init = "git submodule update --init --recursive";
+    interrupted_update(&f, "nestedclean", init);
+    assert_no_checkout(&f, "nestedclean");
+    interrupted_update(
+        &f,
+        "nesteddirty",
+        &format!("{init}; echo mine > 'vendor/child module/.private.local'"),
+    );
+    let saved =
+        checkout(&f, "nesteddirty").join("vendor/child module/vendor/child module/.private.local");
+    assert_eq!(fs::read_to_string(saved).unwrap().trim(), "mine");
+}
+
+#[test]
+fn acquisition_never_reuses_an_existing_branch() {
+    let f = Fixture::new();
+    git(&f.repo, &["branch", "uaw/existing"]);
+    let before = git(&f.repo, &["rev-parse", "uaw/existing"]);
+    git(&f.repo, &["commit", "-qm", "later", "--allow-empty"]);
+    let out = f.uaw(&["acquire", "existing", "--cold", "--no-gc"]);
+    assert!(!out.status.success());
+    assert!(!checkout(&f, "existing").exists());
+    assert_eq!(git(&f.repo, &["rev-parse", "uaw/existing"]), before);
+}
+
+#[test]
+fn aborted_clone_leaves_no_empty_modules_directory_or_branch() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    add_dependency(&f, &child);
+    let out = f
+        .command()
+        .env("GIT_ALLOW_PROTOCOL", "none")
+        .args([
+            "acquire",
+            "denied",
+            "--cold",
+            "--init-submodules",
+            "--no-gc",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "the fixture must reject local clones"
+    );
+    assert_no_checkout(&f, "denied");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn hydration_failure_after_a_successful_submodule_update_is_rolled_back() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    add_dependency(&f, &child);
+    fs::create_dir(f.repo.join("Library")).unwrap();
+    fs::write(f.repo.join("Library/ArtifactDB"), "donor").unwrap();
+    ok(&f.uaw(&["seed"]));
+    let meta = f.repo.join(".git/unity-agent-worktree");
+    let state = fs::read(meta.join("state.json")).unwrap();
+    let snapshot: serde_json::Value = serde_json::from_slice(&state).unwrap();
+    let dir = meta.join(snapshot["snapshot"]["directory"].as_str().unwrap());
+    std::os::unix::fs::symlink(f.repo.join("Tracked"), dir.join("Artifacts")).unwrap();
+    let out = f
+        .command()
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .args(["acquire", "badcache", "--init-submodules", "--no-gc"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("refusing symlink"),
+        "{}",
+        stderr(&out)
+    );
+    assert_no_checkout(&f, "badcache");
+    assert_eq!(fs::read(meta.join("state.json")).unwrap(), state);
+    assert_eq!(fs::read_to_string(f.repo.join("Tracked")).unwrap(), "base");
+}
