@@ -575,6 +575,14 @@ fn verify_force_admin(admin: &Path, head: &str) -> Result<()> {
         let path = entry.path();
         let info = fs::symlink_metadata(&path)?;
         ensure!(plain(&info), "unsafe private worktree metadata");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            ensure!(
+                info.dev() == fs::metadata(admin)?.dev(),
+                "nested volume in private worktree metadata"
+            );
+        }
         match entry.file_name().to_str() {
             Some("HEAD" | "index" | "commondir" | "gitdir") => {
                 ensure!(info.is_file(), "unexpected private Git file")
@@ -585,6 +593,7 @@ fn verify_force_admin(admin: &Path, head: &str) -> Result<()> {
             ),
             Some("logs") => {
                 ensure!(info.is_dir(), "unexpected private logs");
+                validate_generated(&path, admin)?;
                 for log in fs::read_dir(&path)? {
                     let log = log?;
                     let m = fs::symlink_metadata(log.path())?;
@@ -594,7 +603,10 @@ fn verify_force_admin(admin: &Path, head: &str) -> Result<()> {
                     );
                 }
             }
-            Some("refs") => empty_ref_tree(&path)?,
+            Some("refs") => {
+                validate_generated(&path, admin)?;
+                empty_ref_tree(&path)?;
+            }
             Some("modules") => ensure!(info.is_dir(), "unexpected private module metadata"),
             _ => bail!("unexpected private worktree metadata: {}", path.display()),
         }
