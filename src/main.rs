@@ -90,6 +90,8 @@ struct Snapshot {
 struct Entry {
     initial_head: String,
     released_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    modules: Option<safety::ModuleBaselines>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -617,6 +619,20 @@ fn acquire(
             }
             git_str(&path, &["submodule", "update", "--init", "--recursive"])?;
         }
+        // Only establish a baseline for private modules created by this acquisition,
+        // before the worktree is handed to an agent or its final checkout hook runs.
+        let modules = if new_modules.is_some() {
+            match safety::capture_module_baselines(repo, &path) {
+                Ok(baseline) if !baseline.is_empty() => Some(baseline),
+                Ok(_) => None,
+                Err(err) => {
+                    eprintln!("submodule automatic cleanup unavailable: {err:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         if let Some((snap, source)) = snap {
             ensure!(
                 !init_submodules || fingerprint(&path, target)? == snap.fingerprint,
@@ -653,6 +669,7 @@ fn acquire(
             Entry {
                 initial_head: sha.clone(),
                 released_at: None,
+                modules,
             },
         );
         repo.save(state)
@@ -685,7 +702,7 @@ fn gc(repo: &Repo, state: &mut State, apply: bool, grace_minutes: u64) -> Result
     let mut failures = 0;
     for name in names {
         let entry = state.entries[&name].clone();
-        let outcome = (|| -> Result<(File, Option<PathBuf>)> {
+        let outcome = (|| -> Result<(File, Option<(PathBuf, safety::RemovalMode)>)> {
             let since = entry.released_at.context("session is not released")?;
             ensure!(
                 current_time
@@ -709,8 +726,9 @@ fn gc(repo: &Repo, state: &mut State, apply: bool, grace_minutes: u64) -> Result
                 return Ok((lease, None));
             }
             let path = repo.entry_path(&name)?;
-            safety::ensure_removable(repo, &path, &entry.initial_head)?;
-            Ok((lease, Some(path)))
+            let mode =
+                safety::ensure_removable(repo, &path, &entry.initial_head, entry.modules.as_ref())?;
+            Ok((lease, Some((path, mode))))
         })();
         let (_lease, candidate) = match outcome {
             Ok(candidate) => candidate,
@@ -731,11 +749,21 @@ fn gc(repo: &Repo, state: &mut State, apply: bool, grace_minutes: u64) -> Result
             }
             continue;
         }
-        if let Some(path) = candidate {
+        if let Some((path, mode)) = candidate {
             // Do not begin an irreversible removal if the registry is not writable.
             repo.save(state)
                 .context("cannot persist registry; refusing checkout removal")?;
-            if let Err(reason) = safety::git_remove(repo, &path) {
+            // Revalidate the force exception immediately before deleting.
+            let result = if mode == safety::RemovalMode::PrivateSubmodules {
+                safety::ensure_removable(repo, &path, &entry.initial_head, entry.modules.as_ref())
+                    .and_then(|current| {
+                        ensure!(current == mode, "submodule cleanup mode changed");
+                        safety::git_remove(repo, &path, mode)
+                    })
+            } else {
+                safety::git_remove(repo, &path, mode)
+            };
+            if let Err(reason) = result {
                 failures += 1;
                 eprintln!("kept {name}: {reason:#}");
                 continue;

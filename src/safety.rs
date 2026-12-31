@@ -1,10 +1,11 @@
 use crate::{Repo, canonical_path, git, git_str, output, plain};
 use anyhow::{Context, Result, bail, ensure};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
 };
 
@@ -155,17 +156,21 @@ fn check_location(repo: &Repo, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn git_remove(repo: &Repo, path: &Path) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemovalMode {
+    Ordinary,
+    PrivateSubmodules,
+}
+
+pub(crate) fn git_remove(repo: &Repo, path: &Path, mode: RemovalMode) -> Result<()> {
     check_location(repo, path)?;
-    git(
-        &repo.main,
-        &[
-            OsStr::new("worktree"),
-            OsStr::new("remove"),
-            OsStr::new("--"),
-            path.as_os_str(),
-        ],
-    )?;
+    let mut args = vec![OsStr::new("worktree"), OsStr::new("remove")];
+    // One force is required for a private initialized submodule; never override a Git lock.
+    if mode == RemovalMode::PrivateSubmodules {
+        args.push(OsStr::new("--force"));
+    }
+    args.extend([OsStr::new("--"), path.as_os_str()]);
+    git(&repo.main, &args)?;
     Ok(())
 }
 
@@ -392,7 +397,229 @@ fn verify_import_module(path: &Path, commit: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn ensure_removable(repo: &Repo, worktree: &Path, initial_head: &str) -> Result<()> {
+pub(crate) type ModuleBaselines = BTreeMap<String, String>;
+
+struct ModuleAudit<'a> {
+    root: &'a Path,
+    capture: bool,
+    observed: ModuleBaselines,
+}
+
+impl<'a> ModuleAudit<'a> {
+    fn new(root: &'a Path, capture: bool) -> Self {
+        Self {
+            root,
+            capture,
+            observed: BTreeMap::new(),
+        }
+    }
+}
+
+// Fingerprint private Git metadata, including refs, tag objects, config, hooks
+// and every object pack. The index is checked separately; nested
+// modules are visited recursively, not counted twice.
+fn verify_clone_refs(worktree: &Path) -> Result<()> {
+    let refs = git_str(worktree, &["for-each-ref", "--format=%(refname)"])?;
+    ensure!(
+        refs.lines().all(|r| r.starts_with("refs/heads/")
+            || r.starts_with("refs/remotes/")
+            || r.starts_with("refs/tags/")),
+        "submodule contains non-clone refs"
+    );
+    let heads = git_str(
+        worktree,
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(upstream)",
+            "refs/heads",
+        ],
+    )?;
+    ensure!(
+        heads.lines().count() <= 1,
+        "submodule contains multiple local branches"
+    );
+    for line in heads.lines() {
+        let (object, upstream) = line
+            .split_once(' ')
+            .context("submodule local branch has no upstream")?;
+        ensure!(
+            upstream.starts_with("refs/remotes/")
+                && git_str(worktree, &["rev-parse", "--verify", upstream])? == object,
+            "submodule local branch differs from its upstream"
+        );
+    }
+    Ok(())
+}
+
+fn private_module_fingerprint(admin: &Path) -> Result<String> {
+    fn visit(root: &Path, path: &Path, digest: &mut Sha256) -> Result<()> {
+        let info = fs::symlink_metadata(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            ensure!(
+                info.dev() == fs::metadata(root)?.dev(),
+                "nested volume in submodule Git metadata"
+            );
+        }
+        ensure!(
+            plain(&info) && (info.is_file() || info.is_dir()),
+            "unsafe submodule Git metadata: {}",
+            path.display()
+        );
+        let relative = path.strip_prefix(root)?;
+        if relative.components().count() == 1 {
+            ensure!(
+                matches!(
+                    relative.to_str(),
+                    Some(
+                        "HEAD"
+                            | "config"
+                            | "config.worktree"
+                            | "description"
+                            | "index"
+                            | "logs"
+                            | "objects"
+                            | "refs"
+                            | "packed-refs"
+                            | "hooks"
+                            | "info"
+                            | "shallow"
+                            | "FETCH_HEAD"
+                            | "ORIG_HEAD"
+                            | "modules"
+                    )
+                ),
+                "submodule contains unexpected private Git metadata: {}",
+                relative.display()
+            );
+        }
+        let name = relative.as_os_str().as_encoded_bytes();
+        if relative == Path::new("index") {
+            ensure!(info.is_file(), "submodule index is not a regular file");
+            return Ok(());
+        }
+        if relative == Path::new("logs") {
+            ensure!(info.is_dir(), "submodule logs are not a directory");
+            validate_generated(path, root)?;
+        }
+        if relative == Path::new("modules") {
+            ensure!(info.is_dir(), "nested module store is not a directory");
+            return Ok(());
+        }
+        // Do not rely on metadata timestamps or size alone to prove private data unchanged.
+        digest.update((name.len() as u64).to_le_bytes());
+        digest.update(name);
+        digest.update([if info.is_dir() { 1 } else { 2 }]);
+        if info.is_dir() {
+            let mut entries = fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                visit(root, &entry.path(), digest)?;
+            }
+        } else {
+            let mut file = fs::File::open(path)?;
+            digest.update(info.len().to_le_bytes());
+            let mut total = 0_u64;
+            let mut buffer = [0_u8; 64 * 1024];
+            loop {
+                let count = file.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                digest.update(&buffer[..count]);
+                total += count as u64;
+            }
+            ensure!(
+                total == info.len() && file.metadata()?.modified()? == info.modified()?,
+                "submodule Git metadata changed during verification"
+            );
+        }
+        Ok(())
+    }
+    ensure!(
+        fs::symlink_metadata(admin.join("objects/info/alternates"))
+            .is_err_and(|e| e.kind() == ErrorKind::NotFound),
+        "submodule uses an alternate object store"
+    );
+    let mut digest = Sha256::new();
+    visit(admin, admin, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+pub(crate) fn capture_module_baselines(repo: &Repo, worktree: &Path) -> Result<ModuleBaselines> {
+    let admin = worktree_admin(repo, worktree)?;
+    let indexed = index_entries(worktree)?;
+    let links = checkout_links(worktree, &indexed)?;
+    let mut audit = ModuleAudit::new(worktree, true);
+    inspect_submodules(worktree, &admin, &links, &mut audit)?;
+    Ok(audit.observed)
+}
+
+// Forced worktree removal also removes its private administration directory.
+// Permit only verified Git bookkeeping plus the independently audited modules.
+fn verify_force_admin(admin: &Path, head: &str) -> Result<()> {
+    fn empty_ref_tree(path: &Path) -> Result<()> {
+        let info = fs::symlink_metadata(path)?;
+        ensure!(
+            info.is_dir() && plain(&info),
+            "unexpected private ref metadata"
+        );
+        for entry in fs::read_dir(path)? {
+            empty_ref_tree(&entry?.path())?;
+        }
+        Ok(())
+    }
+    for entry in fs::read_dir(admin)? {
+        let entry = entry?;
+        let path = entry.path();
+        let info = fs::symlink_metadata(&path)?;
+        ensure!(plain(&info), "unsafe private worktree metadata");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            ensure!(
+                info.dev() == fs::metadata(admin)?.dev(),
+                "nested volume in private worktree metadata"
+            );
+        }
+        match entry.file_name().to_str() {
+            Some("HEAD" | "index" | "commondir" | "gitdir") => {
+                ensure!(info.is_file(), "unexpected private Git file")
+            }
+            Some("ORIG_HEAD") => ensure!(
+                info.is_file() && fs::read_to_string(&path)?.trim() == head,
+                "private ORIG_HEAD differs from initial commit"
+            ),
+            Some("logs") => {
+                ensure!(info.is_dir(), "unexpected private logs");
+                validate_generated(&path, admin)?;
+                for log in fs::read_dir(&path)? {
+                    let log = log?;
+                    let m = fs::symlink_metadata(log.path())?;
+                    ensure!(
+                        log.file_name() == "HEAD" && m.is_file() && plain(&m),
+                        "unexpected private worktree log"
+                    );
+                }
+            }
+            Some("refs") => {
+                validate_generated(&path, admin)?;
+                empty_ref_tree(&path)?;
+            }
+            Some("modules") => ensure!(info.is_dir(), "unexpected private module metadata"),
+            _ => bail!("unexpected private worktree metadata: {}", path.display()),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_removable(
+    repo: &Repo,
+    worktree: &Path,
+    initial_head: &str,
+    baselines: Option<&ModuleBaselines>,
+) -> Result<RemovalMode> {
     let r = registrations(&repo.main)?
         .into_iter()
         .find(|r| canonical_path(&r.path).is_ok_and(|p| p == worktree))
@@ -402,15 +629,10 @@ pub(crate) fn ensure_removable(repo: &Repo, worktree: &Path, initial_head: &str)
         git_str(worktree, &["rev-parse", "--verify", "HEAD"])? == initial_head,
         "checkout head changed (a commit or reset may hold work)"
     );
-    worktree_admin(repo, worktree)?;
+    let admin = worktree_admin(repo, worktree)?;
     verify_head_reflog(worktree, initial_head)?;
     let indexed = index_entries(worktree)?;
     let links = checkout_links(worktree, &indexed)?;
-    ensure!(
-        links.modules.is_empty(),
-        "submodules require manual cleanup; no forced removal"
-    );
-
     let raw = checked_status(worktree)?;
     ensure!(
         raw.stderr.is_empty(),
@@ -443,7 +665,18 @@ pub(crate) fn ensure_removable(repo: &Repo, worktree: &Path, initial_head: &str)
     // The ordinary Git status deliberately hides nested .git metadata.
     validate_tree(worktree, worktree, Some(&links))?;
     editor_closed(worktree)?;
-    Ok(())
+    let mut audit = ModuleAudit::new(worktree, true);
+    let has_modules = inspect_submodules(worktree, &admin, &links, &mut audit)?;
+    if has_modules {
+        ensure!(
+            !audit.observed.is_empty() && baselines == Some(&audit.observed),
+            "submodule private metadata changed or lacks an acquisition baseline; retained for manual review"
+        );
+        verify_force_admin(&admin, initial_head)?;
+        Ok(RemovalMode::PrivateSubmodules)
+    } else {
+        Ok(RemovalMode::Ordinary)
+    }
 }
 
 pub(crate) fn remove_previous_snapshot(root: &Path, path: &Path) -> Result<()> {
@@ -468,7 +701,8 @@ pub(crate) fn rollback_acquire(
 ) -> Result<()> {
     let admin = worktree_admin(repo, worktree)?;
     verify_head_reflog(worktree, head)?;
-    let has_modules = pristine_tree(worktree, &admin, head, branch)?;
+    let mut audit = ModuleAudit::new(worktree, false);
+    let has_modules = pristine_tree(worktree, &admin, head, branch, &mut audit)?;
     let registration = registrations(&repo.main)?
         .into_iter()
         .find(|entry| canonical_path(&entry.path).is_ok_and(|p| p == worktree))
@@ -478,26 +712,13 @@ pub(crate) fn rollback_acquire(
         "worktree registration changed or is locked"
     );
     if !has_modules {
-        return git_remove(repo, worktree);
+        return git_remove(repo, worktree, RemovalMode::Ordinary);
     }
     ensure!(
         new_modules == Some(admin.join("modules").as_path()),
         "module directory predates this initialization or changed location"
     );
-    // Git requires one --force even for empty modules/ left by an aborted clone.
-    // Never double it: a Git worktree lock must remain authoritative.
-    check_location(repo, worktree)?;
-    git(
-        &repo.main,
-        &[
-            OsStr::new("worktree"),
-            OsStr::new("remove"),
-            OsStr::new("--force"),
-            OsStr::new("--"),
-            worktree.as_os_str(),
-        ],
-    )?;
-    Ok(())
+    git_remove(repo, worktree, RemovalMode::PrivateSubmodules)
 }
 
 fn worktree_admin(repo: &Repo, worktree: &Path) -> Result<PathBuf> {
@@ -555,7 +776,13 @@ fn private_git_dir(path: &Path) -> Result<PathBuf> {
 // Unlike gc, provisional rollback allows no ignored content, including
 // Library/ and Temp/. Git status alone misses ignored files in a submodule,
 // hidden index edits, and loose files under an unpopulated gitlink.
-fn pristine_tree(path: &Path, admin: &Path, head: &str, branch: Option<&str>) -> Result<bool> {
+fn pristine_tree(
+    path: &Path,
+    admin: &Path,
+    head: &str,
+    branch: Option<&str>,
+    audit: &mut ModuleAudit<'_>,
+) -> Result<bool> {
     for entry in fs::read_dir(admin)? {
         let name = entry?.file_name();
         ensure!(
@@ -568,6 +795,28 @@ fn pristine_tree(path: &Path, admin: &Path, head: &str, branch: Option<&str>) ->
     let links = checkout_links(path, &index)?;
     // Check every ancestor of each gitlink before entering a child repository.
     validate_tree(path, path, Some(&links))?;
+    let has_modules = inspect_submodules(path, admin, &links, audit)?;
+    ensure!(
+        git_str(path, &["rev-parse", "HEAD"])? == head
+            && git_str(path, &["rev-parse", "--symbolic-full-name", "HEAD"])?
+                == branch.unwrap_or("HEAD"),
+        "checkout HEAD changed"
+    );
+    let raw = checked_status(path)?;
+    ensure!(
+        raw.stdout.is_empty() && raw.stderr.is_empty(),
+        "checkout contains changes, untracked or ignored files, or Git warnings"
+    );
+    editor_closed(path)?;
+    Ok(has_modules)
+}
+
+fn inspect_submodules(
+    path: &Path,
+    admin: &Path,
+    links: &CheckoutLinks<'_>,
+    audit: &mut ModuleAudit<'_>,
+) -> Result<bool> {
     let mut private_modules = BTreeSet::new();
     let modules = admin.join("modules");
     for (child, commit) in &links.modules {
@@ -580,14 +829,24 @@ fn pristine_tree(path: &Path, admin: &Path, head: &str, branch: Option<&str>) ->
             continue;
         }
         let child_admin = private_git_dir(child)?;
+        let common = git_str(
+            child,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?;
         ensure!(
-            child_admin.starts_with(&modules) && child_admin != modules,
+            child_admin.starts_with(&modules)
+                && child_admin != modules
+                && canonical_path(Path::new(&common))? == child_admin,
             "submodule uses non-private Git metadata: {relative}"
         );
         // A private clone can contain a stash or local commits even if it
         // has returned to the original detached HEAD and a clean status.
+        let registered = registrations(child)?;
         ensure!(
-            registrations(child)?.len() == 1
+            registered.len() == 1
+                && registered.iter().all(|r| !r.locked
+                    && !r.prunable
+                    && canonical_path(&r.path).is_ok_and(|p| p == *child || p == child_admin))
                 && git_str(
                     child,
                     &[
@@ -603,24 +862,29 @@ fn pristine_tree(path: &Path, admin: &Path, head: &str, branch: Option<&str>) ->
                 .is_empty(),
             "submodule contains private history or other worktrees: {relative}"
         );
-        pristine_tree(child, &child_admin, commit, None)
-            .with_context(|| format!("cannot roll back submodule {relative}"))?;
-        private_modules.insert(child_admin);
+        pristine_tree(child, &child_admin, commit, None, audit)
+            .with_context(|| format!("cannot verify submodule {relative}"))?;
+        if audit.capture {
+            verify_clone_refs(child)?;
+            let relative = child
+                .strip_prefix(audit.root)?
+                .to_str()
+                .context("non-UTF-8 module path")?;
+            let fingerprint = private_module_fingerprint(&child_admin)?;
+            ensure!(
+                audit
+                    .observed
+                    .insert(relative.to_owned(), fingerprint)
+                    .is_none(),
+                "duplicate module checkout"
+            );
+        }
+        ensure!(
+            private_modules.insert(child_admin),
+            "submodules share Git metadata"
+        );
     }
-    let has_modules = verify_modules(&modules, &private_modules)?;
-    ensure!(
-        git_str(path, &["rev-parse", "HEAD"])? == head
-            && git_str(path, &["rev-parse", "--symbolic-full-name", "HEAD"])?
-                == branch.unwrap_or("HEAD"),
-        "checkout HEAD changed"
-    );
-    let raw = checked_status(path)?;
-    ensure!(
-        raw.stdout.is_empty() && raw.stderr.is_empty(),
-        "checkout contains changes, untracked or ignored files, or Git warnings"
-    );
-    editor_closed(path)?;
-    Ok(has_modules && !links.modules.is_empty())
+    verify_modules(&modules, &private_modules)
 }
 
 // A failed clone may leave empty directories, including the intermediate
@@ -637,9 +901,28 @@ fn verify_modules(root: &Path, verified: &BTreeSet<PathBuf>) -> Result<bool> {
         "unverified submodule metadata: {}",
         root.display()
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        ensure!(
+            info.dev() == fs::metadata(root.parent().context("module store has no parent")?)?.dev(),
+            "nested volume in module store"
+        );
+    }
     for entry in fs::read_dir(root)? {
         let path = entry?.path();
-        if !verified.contains(&path) {
+        if verified.contains(&path) {
+            let child = fs::symlink_metadata(&path)?;
+            ensure!(
+                child.is_dir() && plain(&child),
+                "unsafe private module store"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                ensure!(child.dev() == info.dev(), "nested volume in module store");
+            }
+        } else {
             verify_modules(&path, verified)?;
         }
     }
