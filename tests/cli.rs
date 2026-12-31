@@ -1039,3 +1039,319 @@ fn rollback_preserves_checkout_when_parent_reflog_cannot_be_verified() {
     assert!(stderr(&out).contains("HEAD reflog"), "{}", stderr(&out));
     assert!(checkout(&f, "missinglog").is_dir());
 }
+
+#[test]
+fn gc_retains_detached_history_after_return_to_managed_branch() {
+    let f = Fixture::new();
+    let path = f.cold("detached-history");
+    git(&path, &["switch", "--detach", "-q"]);
+    fs::write(path.join("draft.txt"), "private work").unwrap();
+    git(&path, &["add", "draft.txt"]);
+    git(&path, &["commit", "-qm", "detached"]);
+    let private = git(&path, &["rev-parse", "HEAD"]);
+    git(&path, &["switch", "-q", "uaw/detached-history"]);
+    ok(&f.uaw(&["release", "detached-history"]));
+    let out = f.apply();
+    ok(&out);
+    assert!(stderr(&out).contains("HEAD reflog"));
+    assert!(path.is_dir());
+    assert_eq!(
+        git(&path, &["show", &format!("{private}:draft.txt")]),
+        "private work"
+    );
+}
+
+#[test]
+fn gc_retains_nested_git_metadata_hidden_in_a_tracked_directory() {
+    let f = Fixture::new();
+    let path = f.cold("nested-metadata");
+    git(&path.join("Packages"), &["init", "-q"]);
+    let saved = path.join("Packages/.git/private-note");
+    fs::write(&saved, "private work").unwrap();
+    assert!(
+        git(
+            &path,
+            &[
+                "status",
+                "--porcelain=v1",
+                "--ignored=matching",
+                "--untracked-files=all"
+            ]
+        )
+        .is_empty()
+    );
+    ok(&f.uaw(&["release", "nested-metadata"]));
+    let out = f.apply();
+    ok(&out);
+    assert!(
+        stderr(&out).contains("unexpected nested repository"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(fs::read_to_string(saved).unwrap(), "private work");
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_allows_unchanged_tracked_symlink_without_following_it() {
+    let f = Fixture::new();
+    let outside = Fixture::new();
+    track_link(&f, "source-link", &outside.repo);
+    let path = f.cold("tracked-link");
+    ok(&f.uaw(&["release", "tracked-link"]));
+    ok(&f.apply());
+    assert!(!path.exists());
+    assert_eq!(
+        fs::read_to_string(outside.repo.join("Tracked")).unwrap(),
+        "base"
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn add_import_module(parent: &Fixture, child: &Fixture) -> PathBuf {
+    git(
+        &parent.repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            child.repo.to_str().unwrap(),
+            "Assets/sub",
+        ],
+    );
+    git(&parent.repo, &["commit", "-qam", "add import dependency"]);
+    parent.repo.join("Assets/sub")
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_seed(f: &Fixture) -> Vec<u8> {
+    fs::create_dir(f.repo.join("Library")).unwrap();
+    fs::write(f.repo.join("Library/ArtifactDB"), "fixture").unwrap();
+    ok(&f.uaw(&["seed"]));
+    fs::read(f.repo.join(".git/unity-agent-worktree/state.json")).unwrap()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seed_rejects_ignored_and_hidden_submodule_inputs_without_replacing_snapshot() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    let path = add_import_module(&f, &child);
+    let state = prepare_seed(&f);
+    let ignored = path.join("notes.local");
+    fs::write(&ignored, "ignored import input").unwrap();
+    assert!(
+        git(
+            &f.repo,
+            &["status", "--porcelain", "--ignore-submodules=none"]
+        )
+        .is_empty()
+    );
+    let out = f.uaw(&["seed"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("Unity input submodule contains"),
+        "{}",
+        stderr(&out)
+    );
+    fs::remove_file(ignored).unwrap();
+    git(&path, &["update-index", "--assume-unchanged", "Tracked"]);
+    fs::write(path.join("Tracked"), "hidden input").unwrap();
+    assert!(
+        git(
+            &f.repo,
+            &["status", "--porcelain", "--ignore-submodules=none"]
+        )
+        .is_empty()
+    );
+    let out = f.uaw(&["seed"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("assume-unchanged"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        fs::read(f.repo.join(".git/unity-agent-worktree/state.json")).unwrap(),
+        state
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seed_rejects_ignored_grandchild_and_uninitialized_import_module() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    let grandchild = Fixture::new();
+    add_dependency(&child, &grandchild);
+    let path = add_import_module(&f, &child);
+    git(
+        &f.repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+        ],
+    );
+    let state = prepare_seed(&f);
+    let ignored = path.join("vendor/child module/hidden.local");
+    fs::write(&ignored, "ignored nested input").unwrap();
+    let out = f.uaw(&["seed"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("Unity input submodule contains"),
+        "{}",
+        stderr(&out)
+    );
+    fs::remove_file(ignored).unwrap();
+    git(&f.repo, &["submodule", "deinit", "--", "Assets/sub"]);
+    let out = f.uaw(&["seed"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("not initialized"), "{}", stderr(&out));
+    assert_eq!(
+        fs::read(f.repo.join(".git/unity-agent-worktree/state.json")).unwrap(),
+        state
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seed_rejects_nested_repository_hidden_in_unity_inputs() {
+    let f = Fixture::new();
+    let state = prepare_seed(&f);
+    git(&f.repo.join("Packages"), &["init", "-q"]);
+    let out = f.uaw(&["seed"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("unexpected nested repository"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        fs::read(f.repo.join(".git/unity-agent-worktree/state.json")).unwrap(),
+        state
+    );
+}
+
+#[test]
+fn gc_reconciles_only_released_missing_worktrees_with_no_registration() {
+    let f = Fixture::new();
+    let released = f.cold("removed-outside");
+    let active = f.cold("removed-active");
+    ok(&f.uaw(&["release", "removed-outside"]));
+    for path in [&released, &active] {
+        git(
+            &f.repo,
+            &["worktree", "remove", "--", path.to_str().unwrap()],
+        );
+    }
+    let preview = f.uaw(&["gc", "--grace-minutes", "0"]);
+    ok(&preview);
+    assert!(stdout(&preview).contains("stale\tremoved-outside"));
+    let before = f.uaw(&["list", "--json"]);
+    assert!(stdout(&before).contains("\"removed-outside\""));
+    ok(&f.apply());
+    let after = f.uaw(&["list", "--json"]);
+    assert!(!stdout(&after).contains("\"removed-outside\""));
+    assert!(stdout(&after).contains("\"removed-active\""));
+    assert_eq!(
+        git(&f.repo, &["rev-parse", "uaw/removed-outside"]),
+        git(&f.repo, &["rev-parse", "main"])
+    );
+}
+
+#[test]
+fn gc_never_forgets_missing_path_that_is_still_registered() {
+    let f = Fixture::new();
+    let path = f.cold("missing-registered");
+    ok(&f.uaw(&["release", "missing-registered"]));
+    fs::rename(&path, path.with_file_name("moved-manually")).unwrap();
+    let out = f.apply();
+    ok(&out);
+    assert!(stderr(&out).contains("still has a Git registration"));
+    assert!(stdout(&f.uaw(&["list", "--json"])).contains("\"missing-registered\""));
+    assert!(path.with_file_name("moved-manually").is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_refuses_to_delete_if_registry_cannot_be_written() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root bypasses filesystem permissions; the normal-user case exercises the actual failure.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let f = Fixture::new();
+    let path = f.cold("registry-readonly");
+    ok(&f.uaw(&["release", "registry-readonly"]));
+    let registry = f.repo.join(".git/unity-agent-worktree");
+    let mode = fs::metadata(&registry).unwrap().permissions().mode();
+    fs::set_permissions(&registry, fs::Permissions::from_mode(mode & !0o222)).unwrap();
+    let out = f.apply();
+    fs::set_permissions(&registry, fs::Permissions::from_mode(mode)).unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("refusing checkout removal"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(path.is_dir());
+    ok(&f.apply());
+    assert!(!path.exists());
+}
+
+#[test]
+fn gc_retains_worktree_private_refs_not_reachable_from_branches() {
+    let f = Fixture::new();
+    let path = f.cold("private-ref");
+    let private = git(
+        &path,
+        &[
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "HEAD",
+            "-m",
+            "private work",
+        ],
+    );
+    git(&path, &["update-ref", "refs/worktree/private", &private]);
+    ok(&f.uaw(&["release", "private-ref"]));
+    let out = f.apply();
+    ok(&out);
+    assert!(
+        stderr(&out).contains("worktree-private refs"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(git(&path, &["rev-parse", "refs/worktree/private"]), private);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_acquire_preserves_worktree_private_refs() {
+    let f = Fixture::new();
+    post_checkout_hook(
+        &f,
+        "sha=$(git commit-tree 'HEAD^{tree}' -p HEAD -m private); git update-ref refs/worktree/private \"$sha\"; exit 42",
+    );
+    let out = f.uaw(&["acquire", "private-ref", "--cold", "--no-gc"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("worktree-private refs"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        !git(
+            &checkout(&f, "private-ref"),
+            &["rev-parse", "refs/worktree/private"]
+        )
+        .is_empty()
+    );
+}
