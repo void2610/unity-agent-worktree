@@ -251,7 +251,7 @@ fn nested_repo_and_unmanaged_checkout_are_not_removed() {
 }
 
 #[test]
-fn submodule_worktrees_are_previewed_as_ineligible() {
+fn submodule_worktrees_initialized_after_acquisition_are_retained() {
     let f = Fixture::new();
     let child = Fixture::new();
     git(
@@ -281,7 +281,7 @@ fn submodule_worktrees_are_previewed_as_ineligible() {
     ok(&f.uaw(&["release", "submodule"]));
     let out = f.apply();
     ok(&out);
-    assert!(stderr(&out).contains("submodules require manual cleanup"));
+    assert!(stderr(&out).contains("lacks an acquisition baseline"));
     assert!(path.join("dependency/Tracked").exists());
 }
 
@@ -1354,4 +1354,229 @@ fn failed_acquire_preserves_worktree_private_refs() {
         )
         .is_empty()
     );
+}
+
+fn initialized_checkout(f: &Fixture, name: &str) -> PathBuf {
+    let out = f
+        .command()
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .args(["acquire", name, "--cold", "--init-submodules", "--no-gc"])
+        .output()
+        .unwrap();
+    ok(&out);
+    assert!(
+        !stderr(&out).contains("automatic cleanup unavailable"),
+        "{}",
+        stderr(&out)
+    );
+    PathBuf::from(stdout(&out).trim())
+}
+
+#[test]
+fn gc_collects_released_pristine_nested_submodules_on_next_acquire() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    let grandchild = Fixture::new();
+    add_dependency(&child, &grandchild);
+    git(&child.repo, &["tag", "upstream-release"]);
+    add_dependency(&f, &child);
+    let path = initialized_checkout(&f, "with-submodules");
+    let child_path = path.join("vendor/child module");
+    assert!(child_path.join("vendor/child module/Tracked").is_file());
+    let admin = PathBuf::from(git(&child_path, &["rev-parse", "--absolute-git-dir"]));
+    fs::create_dir(path.join("Library")).unwrap();
+    fs::write(path.join("Library/cache"), "discardable Unity cache").unwrap();
+    ok(&f.uaw(&["release", "with-submodules"]));
+    let before = f.uaw(&["gc", "--grace-minutes", "0"]);
+    ok(&before);
+    assert!(
+        stdout(&before).contains("eligible\twith-submodules"),
+        "{}",
+        stdout(&before)
+    );
+    let out = f
+        .command()
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .args([
+            "acquire",
+            "next",
+            "--cold",
+            "--init-submodules",
+            "--grace-minutes",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    ok(&out);
+    assert!(!path.exists(), "{}", stderr(&out));
+    assert!(!admin.exists());
+    assert!(
+        PathBuf::from(stdout(&out).trim())
+            .join("vendor/child module/Tracked")
+            .exists()
+    );
+    assert_eq!(
+        git(&f.repo, &["rev-parse", "uaw/with-submodules"]),
+        git(&f.repo, &["rev-parse", "main"])
+    );
+    assert_eq!(
+        fs::read_to_string(f.repo.join("vendor/child module/Tracked")).unwrap(),
+        "base"
+    );
+}
+
+#[test]
+fn gc_collects_uninitialized_gitlinks_without_private_metadata() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    add_dependency(&f, &child);
+    let path = f.cold("uninitialized");
+    assert!(
+        fs::read_dir(path.join("vendor/child module"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    ok(&f.uaw(&["release", "uninitialized"]));
+    let out = f.apply();
+    ok(&out);
+    assert!(!path.exists(), "{}", stderr(&out));
+}
+
+#[test]
+fn gc_keeps_submodule_metadata_and_dirty_files_even_when_parent_is_clean() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    add_dependency(&f, &child);
+    for name in [
+        "ignored",
+        "tag",
+        "localbranch",
+        "config",
+        "privatefile",
+        "hidden",
+        "detached",
+        "object",
+    ] {
+        let path = initialized_checkout(&f, name);
+        let module = path.join("vendor/child module");
+        let admin = PathBuf::from(git(&module, &["rev-parse", "--absolute-git-dir"]));
+        match name {
+            "ignored" => fs::write(module.join("notes.local"), "private data").unwrap(),
+            "tag" => {
+                git(&module, &["tag", "private-tag"]);
+            }
+            "localbranch" => {
+                git(&module, &["branch", "private-branch"]);
+            }
+            "config" => {
+                git(&module, &["config", "user.name", "Private Name"]);
+            }
+            "privatefile" => fs::write(admin.join("private-note"), "keep me").unwrap(),
+            "hidden" => {
+                git(&module, &["update-index", "--assume-unchanged", "Tracked"]);
+                fs::write(module.join("Tracked"), "private edit").unwrap();
+            }
+            "detached" => {
+                let head = git(&module, &["rev-parse", "HEAD"]);
+                git(
+                    &module,
+                    &[
+                        "-c",
+                        "user.name=Fixture",
+                        "-c",
+                        "user.email=fixture@example.invalid",
+                        "-c",
+                        "commit.gpgsign=false",
+                        "commit",
+                        "--allow-empty",
+                        "-qm",
+                        "private",
+                    ],
+                );
+                git(&module, &["reset", "--hard", &head]);
+            }
+            "object" => {
+                git(
+                    &module,
+                    &[
+                        "-c",
+                        "user.name=Fixture",
+                        "-c",
+                        "user.email=fixture@example.invalid",
+                        "commit-tree",
+                        "HEAD^{tree}",
+                        "-p",
+                        "HEAD",
+                        "-m",
+                        "unreferenced private object",
+                    ],
+                );
+            }
+            _ => unreachable!(),
+        }
+        ok(&f.uaw(&["release", name]));
+        let out = f.apply();
+        ok(&out);
+        assert!(module.is_dir(), "lost {name}: {}", stderr(&out));
+        assert!(admin.is_dir(), "lost metadata for {name}");
+    }
+}
+
+#[test]
+fn gc_retains_nested_module_with_changed_private_ref() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    let grandchild = Fixture::new();
+    add_dependency(&child, &grandchild);
+    add_dependency(&f, &child);
+    let path = initialized_checkout(&f, "nested-private");
+    let nested = path.join("vendor/child module/vendor/child module");
+    git(&nested, &["tag", "private-grandchild-tag"]);
+    ok(&f.uaw(&["release", "nested-private"]));
+    ok(&f.apply());
+    assert!(nested.is_dir());
+    assert!(!git(&nested, &["tag", "--list", "private-grandchild-tag"]).is_empty());
+}
+
+#[test]
+fn gc_retains_submodules_after_baseline_is_removed_from_legacy_state() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    add_dependency(&f, &child);
+    let path = initialized_checkout(&f, "legacy");
+    ok(&f.uaw(&["release", "legacy"]));
+    let state_path = f.repo.join(".git/unity-agent-worktree/state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    state["entries"]["legacy"]
+        .as_object_mut()
+        .unwrap()
+        .remove("modules");
+    fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let out = f.apply();
+    ok(&out);
+    assert!(
+        stderr(&out).contains("lacks an acquisition baseline"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(path.join("vendor/child module/Tracked").exists());
+}
+
+#[test]
+fn forced_gc_retains_unexpected_parent_worktree_metadata() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    add_dependency(&f, &child);
+    let path = initialized_checkout(&f, "parent-metadata");
+    let admin = PathBuf::from(git(&path, &["rev-parse", "--absolute-git-dir"]));
+    let private = admin.join("private-note");
+    fs::write(&private, "private work").unwrap();
+    ok(&f.uaw(&["release", "parent-metadata"]));
+    let out = f.apply();
+    ok(&out);
+    assert!(stderr(&out).contains("unexpected private worktree metadata"));
+    assert_eq!(fs::read_to_string(private).unwrap(), "private work");
+    assert!(path.join("vendor/child module/Tracked").is_file());
 }
