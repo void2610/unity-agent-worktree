@@ -572,12 +572,8 @@ fn assert_no_checkout(f: &Fixture, name: &str) {
     );
 }
 
-#[test]
-fn mismatched_seed_skips_submodule_setup_and_allows_retry() {
-    let f = Fixture::new();
-    let child = Fixture::new();
-    add_dependency(&f, &child);
-    // A deliberately incompatible seed works even on a cold-only volume.
+// A deliberately incompatible seed works even on a cold-only volume.
+fn mismatched_seed(f: &Fixture) {
     let meta = f.repo.join(".git/unity-agent-worktree");
     fs::create_dir_all(meta.join("snapshot-test")).unwrap();
     let state = serde_json::json!({
@@ -586,6 +582,14 @@ fn mismatched_seed_skips_submodule_setup_and_allows_retry() {
         "entries": {}
     });
     fs::write(meta.join("state.json"), state.to_string()).unwrap();
+}
+
+#[test]
+fn mismatched_seed_skips_submodule_setup_and_allows_retry() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    add_dependency(&f, &child);
+    mismatched_seed(&f);
     let out = f
         .command()
         .env("GIT_ALLOW_PROTOCOL", "none")
@@ -819,4 +823,139 @@ fn hydration_failure_after_a_successful_submodule_update_is_rolled_back() {
     assert_no_checkout(&f, "badcache");
     assert_eq!(fs::read(meta.join("state.json")).unwrap(), state);
     assert_eq!(fs::read_to_string(f.repo.join("Tracked")).unwrap(), "base");
+}
+
+#[cfg(unix)]
+fn track_link(f: &Fixture, name: &str, target: &Path) {
+    git(&f.repo, &["config", "core.symlinks", "true"]);
+    std::os::unix::fs::symlink(target, f.repo.join(name)).unwrap();
+    git(&f.repo, &["add", "--", name]);
+    git(&f.repo, &["commit", "-qm", "track symlink"]);
+    assert!(git(&f.repo, &["ls-files", "--stage", "--", name]).starts_with("120000 "));
+}
+
+#[cfg(unix)]
+#[test]
+fn seed_mismatch_rolls_back_dangling_tracked_links_to_an_uninitialized_module() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    add_dependency(&f, &child);
+    fs::create_dir(f.repo.join(".github")).unwrap();
+    track_link(
+        &f,
+        ".editorconfig",
+        Path::new("vendor/child module/Tracked"),
+    );
+    track_link(
+        &f,
+        ".github/CODEOWNERS",
+        Path::new("../vendor/child module/Tracked"),
+    );
+    mismatched_seed(&f);
+    let out = f
+        .command()
+        .env("GIT_ALLOW_PROTOCOL", "none")
+        .args([
+            "acquire",
+            "dangling",
+            "--target",
+            "mac",
+            "--init-submodules",
+            "--no-gc",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("package manifest/lock differs"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        !stderr(&out).contains("could not roll back"),
+        "{}",
+        stderr(&out)
+    );
+    assert_no_checkout(&f, "dangling");
+    assert_eq!(
+        fs::read_to_string(f.repo.join(".editorconfig")).unwrap(),
+        "base"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_checks_tracked_module_symlinks_as_leaves_without_following_them() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    let outside = Fixture::new();
+    track_link(&child, "outside", &outside.repo);
+    track_link(&child, "dangling", Path::new("no such file\n"));
+    add_dependency(&f, &child);
+    let out = interrupted_update(&f, "links", ":");
+    assert!(
+        !stderr(&out).contains("could not roll back"),
+        "{}",
+        stderr(&out)
+    );
+    assert_no_checkout(&f, "links");
+    assert_eq!(
+        fs::read_to_string(outside.repo.join("Tracked")).unwrap(),
+        "base"
+    );
+    assert!(outside.repo.join(".git/HEAD").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_preserves_new_modified_ignored_and_hidden_symlinks() {
+    let f = Fixture::new();
+    let child = Fixture::new();
+    track_link(&child, "link", Path::new("Tracked"));
+    add_dependency(&f, &child);
+    for (name, change, leaf) in [
+        ("newlink", "ln -s mine new", "new"),
+        ("ignoredlink", "ln -s mine .ignored.local", ".ignored.local"),
+        ("editedlink", "ln -sfn mine link", "link"),
+        ("stagedlink", "ln -sfn mine link; git add link", "link"),
+        (
+            "hiddenlink",
+            "git update-index --assume-unchanged link; ln -sfn mine link",
+            "link",
+        ),
+        (
+            "skippedlink",
+            "git update-index --skip-worktree link; ln -sfn mine link",
+            "link",
+        ),
+        ("typelink", "rm Tracked; ln -s mine Tracked", "Tracked"),
+    ] {
+        let out = interrupted_update(&f, name, change);
+        assert!(
+            stderr(&out).contains("could not roll back"),
+            "{name}: {}",
+            stderr(&out)
+        );
+        let saved = checkout(&f, name).join("vendor/child module").join(leaf);
+        assert_eq!(fs::read_link(saved).unwrap(), Path::new("mine"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn collection_still_rejects_symlinks_under_generated_directories() {
+    let f = Fixture::new();
+    let path = f.cold("generatedlink");
+    fs::create_dir(path.join("Library")).unwrap();
+    let link = path.join("Library/unsafe");
+    std::os::unix::fs::symlink("../Tracked", &link).unwrap();
+    ok(&f.uaw(&["release", "generatedlink"]));
+    let out = f.apply();
+    ok(&out);
+    assert!(
+        stderr(&out).contains("link or reparse point"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(fs::read_link(link).unwrap(), Path::new("../Tracked"));
 }

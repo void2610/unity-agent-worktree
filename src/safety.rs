@@ -1,7 +1,7 @@
 use crate::{Repo, canonical_path, git, git_str, output, plain};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs,
     io::ErrorKind,
@@ -169,13 +169,19 @@ pub(crate) fn git_remove(repo: &Repo, path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct CheckoutLinks<'a> {
+    symlinks: BTreeMap<PathBuf, &'a str>,
+    modules: BTreeMap<PathBuf, &'a str>,
+}
+
 fn validate_generated(path: &Path, checkout: &Path) -> Result<()> {
-    validate_tree(path, checkout, &BTreeSet::new())
+    validate_tree(path, checkout, None)
 }
 
 // Git deliberately omits .git directories from status, even one created
 // inside an otherwise tracked folder. Inspect the actual directory tree too.
-fn validate_tree(path: &Path, checkout: &Path, gitlinks: &BTreeSet<PathBuf>) -> Result<()> {
+fn validate_tree(path: &Path, checkout: &Path, links: Option<&CheckoutLinks<'_>>) -> Result<()> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt as _;
     ensure!(path.starts_with(checkout), "path escaped checkout");
@@ -185,22 +191,45 @@ fn validate_tree(path: &Path, checkout: &Path, gitlinks: &BTreeSet<PathBuf>) -> 
         info.dev() == fs::metadata(checkout)?.dev(),
         "nested volume in checkout"
     );
+    // Git stores the link text verbatim. Its destination can be missing
+    // until submodule init, or entirely outside the provisional checkout.
+    // Never stat, canonicalize or traverse that destination.
+    if info.is_symlink()
+        && let Some(oid) = links.and_then(|s| s.symlinks.get(path))
+    {
+        let target = fs::read_link(path)?;
+        let blob = git(
+            checkout,
+            &[
+                OsStr::new("--no-replace-objects"),
+                OsStr::new("cat-file"),
+                OsStr::new("blob"),
+                OsStr::new(oid),
+            ],
+        )?;
+        ensure!(
+            target.as_os_str().as_encoded_bytes() == blob,
+            "tracked symlink changed: {}",
+            path.display()
+        );
+        return Ok(());
+    }
     ensure!(plain(&info), "link or reparse point in checkout");
     ensure!(
         info.is_file() || info.is_dir(),
         "symlink or special file in checkout"
     );
-    if info.is_dir() && !gitlinks.contains(path) {
+    if info.is_dir() && !links.is_some_and(|s| s.modules.contains_key(path)) {
         for entry in fs::read_dir(path)? {
             let entry = entry?;
             if entry.file_name().eq_ignore_ascii_case(".git") {
                 ensure!(
-                    path == checkout && entry.file_name() == ".git",
+                    links.is_some() && path == checkout && entry.file_name() == ".git",
                     "unexpected nested repository"
                 );
                 continue;
             }
-            validate_tree(&entry.path(), checkout, gitlinks)?;
+            validate_tree(&entry.path(), checkout, links)?;
         }
     }
     Ok(())
@@ -413,34 +442,48 @@ fn pristine_tree(path: &Path, admin: &Path, head: &str, branch: Option<&str>) ->
             admin.display()
         );
     }
-    let mut gitlinks = BTreeSet::new();
-    let mut private_modules = BTreeSet::new();
-    let modules = admin.join("modules");
     let index = index_entries(path)?;
+    let mut links = CheckoutLinks::default();
     for record in index
         .split(|b| *b == 0)
-        .filter(|r| r.starts_with(b"160000 "))
+        .filter(|r| r.starts_with(b"160000 ") || r.starts_with(b"120000 "))
     {
-        let (mode, relative) = std::str::from_utf8(record)?
+        let (header, relative) = std::str::from_utf8(record)?
             .split_once('\t')
-            .context("invalid gitlink")?;
-        let commit = mode
-            .strip_prefix("160000 ")
-            .and_then(|s| s.strip_suffix(" 0"))
-            .context("unmerged gitlink")?;
+            .context("invalid checkout link")?;
+        let (mode, oid) = header
+            .strip_suffix(" 0")
+            .and_then(|s| s.split_once(' '))
+            .context("unmerged checkout link")?;
+        ensure!(
+            !oid.is_empty() && oid.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid link object"
+        );
         let child = path.join(relative);
         ensure!(
-            child.starts_with(path)
-                && child != path
-                && canonical_path(&child)? == child
-                && plain(&fs::symlink_metadata(&child)?),
+            child.starts_with(path) && child != path,
+            "unsafe link path: {relative}"
+        );
+        if mode == "120000" {
+            links.symlinks.insert(child, oid);
+        } else {
+            links.modules.insert(child, oid);
+        }
+    }
+    // Check every ancestor of each gitlink before entering a child repository.
+    validate_tree(path, path, Some(&links))?;
+    let mut private_modules = BTreeSet::new();
+    let modules = admin.join("modules");
+    for (child, commit) in &links.modules {
+        let relative = child.strip_prefix(path)?.display();
+        ensure!(
+            plain(&fs::symlink_metadata(child)?) && canonical_path(child)? == *child,
             "unsafe submodule path: {relative}"
         );
-        gitlinks.insert(child.clone());
-        if fs::read_dir(&child)?.next().is_none() {
+        if fs::read_dir(child)?.next().is_none() {
             continue;
         }
-        let child_admin = private_git_dir(&child)?;
+        let child_admin = private_git_dir(child)?;
         ensure!(
             child_admin.starts_with(&modules) && child_admin != modules,
             "submodule uses non-private Git metadata: {relative}"
@@ -448,9 +491,9 @@ fn pristine_tree(path: &Path, admin: &Path, head: &str, branch: Option<&str>) ->
         // A private clone can contain a stash or local commits even if it
         // has returned to the original detached HEAD and a clean status.
         ensure!(
-            registrations(&child)?.len() == 1
+            registrations(child)?.len() == 1
                 && git_str(
-                    &child,
+                    child,
                     &[
                         "rev-list",
                         "-1",
@@ -464,11 +507,10 @@ fn pristine_tree(path: &Path, admin: &Path, head: &str, branch: Option<&str>) ->
                 .is_empty(),
             "submodule contains private history or other worktrees: {relative}"
         );
-        pristine_tree(&child, &child_admin, commit, None)
+        pristine_tree(child, &child_admin, commit, None)
             .with_context(|| format!("cannot roll back submodule {relative}"))?;
         private_modules.insert(child_admin);
     }
-    validate_tree(path, path, &gitlinks)?;
     let has_modules = verify_modules(&modules, &private_modules)?;
     ensure!(
         git_str(path, &["rev-parse", "HEAD"])? == head
@@ -482,7 +524,7 @@ fn pristine_tree(path: &Path, admin: &Path, head: &str, branch: Option<&str>) ->
         "checkout contains changes, untracked or ignored files, or Git warnings"
     );
     editor_closed(path)?;
-    Ok(has_modules && !gitlinks.is_empty())
+    Ok(has_modules && !links.modules.is_empty())
 }
 
 // A failed clone may leave empty directories, including the intermediate
